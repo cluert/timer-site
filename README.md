@@ -1,0 +1,46 @@
+# Practice Tracker
+
+A small, dark-themed, mobile-first web app for timing and tracking practice sessions.
+Plain HTML/CSS/JS — no build step, no server, no dependencies.
+
+## Features
+
+- **Activities → sub-activities** (e.g. Weightlifting → Bench press, Work → Answering e-mails)
+- **Variables per sub-activity** (number or text, optional unit) recorded with every session.
+  New sessions are pre-filled with the last values, and number fields have −/+ buttons.
+- **Done / Skipped** toggle for each sub-activity per day (tap again to clear).
+  Saving a session marks the day done automatically.
+- **Session timer** with start/stop/reset. It is timestamp-based, so it keeps counting
+  correctly if the phone locks or the tab reloads, and it keeps the screen awake while running
+  (where the browser supports it).
+- **Calendar** with completed / partly skipped / skipped days, per-activity filter,
+  monthly totals, current streak, and editing of any day's marks.
+- **Export / import** a JSON backup.
+
+## Where data is stored
+
+GitHub Pages only serves static files, so the app stores everything in the browser's
+`localStorage` on the device. That means:
+
+- Data is private to that device + browser and does **not** sync between devices.
+- Clearing site data deletes it. Safari may also clear it if the site isn't opened for
+  several weeks — adding it to the Home Screen avoids that.
+- Use **Data → Export backup** regularly; **Import** restores it (also how you move to a new phone).
+
+## Publish on GitHub Pages
+
+1. Create a GitHub repository and push these files to it (they belong at the repository root).
+2. In the repository, go to **Settings → Pages**.
+3. Under **Build and deployment**, choose **Deploy from a branch**, pick `main` and `/ (root)`, and save.
+4. After a minute the site is at `https://<your-username>.github.io/<repo-name>/`.
+
+On your phone, open that address and use **Share → Add to Home Screen** (iPhone) or
+**⋮ → Add to Home screen / Install app** (Android) so it opens full-screen like an app.
+
+## Running locally
+
+Open `index.html` directly in a browser, or serve the folder, for example:
+
+```
+python -m http.server 8000
+```
