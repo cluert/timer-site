@@ -358,7 +358,7 @@ async function phaseForm(title, p = {}) {
 /* =====================================================================
    Views — each returns { title, back, tab, body } or null (redirected)
    ===================================================================== */
-const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKey(), lastSub: {}, phaseIdx: {} };
+const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKey(), calEdit: null, lastSub: {}, phaseIdx: {} };
 
 const views = {
   home() {
@@ -556,10 +556,21 @@ const views = {
       const rows = db.sessions.filter((x) => x.aid === a.id && x.date === sel).map((x) => {
         const s = x.sid ? getSub(a.id, x.sid) : null;
         if (x.sid && !s) return '';
-        return `<div class="day-sub">
-            <div class="row"><div class="grow">${s ? esc(s.name) : 'Session'}</div><span class="muted small">${fmtDur(x.durationSec)}</span>
-              <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete entry">✕</button></div>
-            ${valueChips(subVars(a.id, x.sid || ''), x.values)}
+        const vars = subVars(a.id, x.sid || ''), editing = ui.calEdit === x.id;
+        const head = `<div class="row"><div class="grow">${s ? esc(s.name) : 'Session'}</div><span class="muted small">${fmtDur(x.durationSec)}</span>
+              ${editing ? '' : `<button class="x-btn edit" data-action="editEntry" data-id="${x.id}" aria-label="Edit values">✎</button>`}
+              <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete entry">✕</button></div>`;
+        if (!editing) return `<div class="day-sub">${head}${valueChips(vars, x.values)}</div>`;
+        // Edit mode: every variable as a plain text box (empty ones too), then Save / Cancel.
+        return `<div class="day-sub editing" data-entry="${x.id}">${head}
+            ${vars.map((v) => `<label>${esc(varLabel(v))}<input type="${v.type === 'number' ? 'number' : 'text'}"
+                ${v.type === 'number' ? 'inputmode="decimal" step="any"' : 'autocomplete="off"'}
+                data-edit-var="${v.id}" value="${esc(x.values?.[v.id] ?? '')}"></label>`).join('')
+              || '<p class="muted small">This entry has no variables.</p>'}
+            <div class="btn-row">
+              <button class="btn primary" data-action="saveEntry" data-id="${x.id}">✓ Save</button>
+              <button class="btn" data-action="cancelEntry">Cancel</button>
+            </div>
           </div>`;
       }).join('');
       return `<div class="card"><h3>${esc(a.name)}</h3>${statusToggle(sel, a.id)}${rows}</div>`;
@@ -994,7 +1005,27 @@ const actions = {
     const d = new Date(ui.calYear, ui.calMonth + Number(dir), 1);
     ui.calYear = d.getFullYear(); ui.calMonth = d.getMonth(); render();
   },
-  selectDay({ date }) { ui.calSelected = date; render(); },
+  selectDay({ date }) { ui.calSelected = date; ui.calEdit = null; render(); },
+  editEntry({ id }) {
+    ui.calEdit = id; render();
+    document.querySelector(`[data-entry="${id}"] input`)?.focus();
+  },
+  cancelEntry() { ui.calEdit = null; render(); },
+  saveEntry({ id }) {
+    const x = db.sessions.find((e) => e.id === id);
+    if (!x) return;
+    const values = {};
+    for (const v of subVars(x.aid, x.sid || '')) {
+      const input = document.querySelector(`[data-entry="${id}"] [data-edit-var="${v.id}"]`);
+      const val = parseVal(v, input ? input.value : x.values?.[v.id]);
+      if (val !== undefined) values[v.id] = val;
+    }
+    x.values = values;
+    // Keep an open session on this record's day in step with the edit.
+    if (timer?.aid === x.aid && timer.day === x.date && timer.values[x.sid || '']) timer.values[x.sid || ''] = { ...values };
+    ui.calEdit = null;
+    save(); saveTimer(); toast('Entry updated ✓'); render();
+  },
 
   exportData() {
     const blob = new Blob([JSON.stringify({ app: 'practice-tracker', version: 2, exported: new Date().toISOString(), ...db }, null, 2)],

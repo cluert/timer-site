@@ -19,7 +19,7 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
   **Finish** saves an entry for each sub-activity you practised and marks the activity done for today.
   Each sub-activity has at most one entry per day: finishing again adds the time to it, and once a
   day's entry exists its values show in the fields and editing them updates the entry directly.
-  Entries can be deleted from the calendar's day details.
+  In the calendar's day details, each entry has ✎ (edit its values, then Save) and ✕ (delete).
 - **Timer phases** (optional, per activity, set up in Setup): each phase has a name, duration, colour
   and alarm sound (chime, beep, bell, buzzer, vibrate only or silent). The timer counts down the current
   phase and shows all phases as coloured buttons; when a phase ends the alarm plays, the timer stops and
