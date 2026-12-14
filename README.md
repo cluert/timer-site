@@ -14,7 +14,7 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
   values are still recorded separately for each sub-activity.
   New sessions are pre-filled with the last values, and number fields have −/+ buttons.
 - **One practice screen per activity**: the session timer at the top, the selected sub-activity's
-  variables and notes below it, and the list of sub-activities at the bottom. Tap a
+  variables below it, and the list of sub-activities at the bottom. Tap a
   sub-activity to switch to it; while the timer runs, time is credited to whichever one is selected.
   **Finish** saves an entry for each sub-activity you practised and marks the activity done for today.
   Each sub-activity has at most one entry per day: finishing again adds the time to it, and once a
@@ -26,7 +26,7 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
   moves to the next phase (wrapping to the first), and waits for you to press Start.
   Phones may hold back the alarm while the screen is off or the browser is in the background; the
   timer keeps the screen awake while it runs to avoid that, where the browser supports it.
-- **Done / Skipped** for each activity per day (tap again to clear).
+- **Done / Skipped** for each activity per day: **Finish & mark today done** on the practice screen marks it done; to mark a day skipped or clear a mark, use the Done / Skipped buttons in the calendar's day details (tap again to clear).
 - The timer is timestamp-based, so it keeps counting correctly if the phone locks or the tab
   reloads, and it keeps the screen awake while running (where the browser supports it).
 - **Calendar** with completed / partly skipped / skipped days, per-activity filter,

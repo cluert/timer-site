@@ -146,7 +146,6 @@ function loadSub(sid) {
   if (timer.values[sid]) return;
   const rec = dayRecord(timer.aid, sid, timer.day);
   timer.values[sid] = rec ? { ...rec.values } : lastValues(timer.aid, sid);
-  if (rec?.notes) timer.notes[sid] = rec.notes;
 }
 
 /* ---------- Timer phases ---------- */
@@ -403,7 +402,6 @@ const views = {
     const vars = subVars(aid, sid);
     const rec = dayRecord(aid, sid, mine ? timer.day : today);
     const vals = (mine && timer.values[sid]) || (rec ? rec.values : lastValues(aid, sid));
-    const notes = (mine ? timer.notes[sid] : null) ?? rec?.notes ?? '';
 
     const timerCard = other
       ? `<div class="card">
@@ -448,7 +446,6 @@ const views = {
         ${rec ? '<p class="muted small" style="margin:-6px 0 12px">Recorded today · changes update the record</p>' : ''}
         ${vars.map((v) => varInput(v, aid, sid, vals[v.id], !!other)).join('')
           || `<p class="muted small">No variables. <a href="${s ? `#/setup/s/${aid}/${sid}` : `#/setup/a/${aid}`}" style="color:var(--accent)">Add some in Setup</a>.</p>`}
-        ${other ? '' : `<label>Notes<textarea data-field="notes" data-aid="${aid}" data-sid="${sid}" placeholder="Optional">${esc(notes)}</textarea></label>`}
       </div>`;
 
     const actionsHtml = other ? '' : `<button class="btn success block big" data-action="finishSession" data-aid="${aid}">✓ Finish &amp; mark today done</button>
@@ -468,10 +465,6 @@ const views = {
     return {
       title: a.name, back: '#/', tab: 'home',
       body: `${timerCard}${current}${actionsHtml}
-        <div class="card" style="margin-top:22px">
-          <h3>Today · ${fmtDate(today)}</h3>
-          ${statusToggle(today, aid)}
-        </div>
         <h2>Sub-activities</h2>
         ${list ? `<div class="card sub-list">${list}</div>`
           : `<div class="card"><p class="muted small" style="margin:0">No sub-activities yet. You can split ${esc(a.name)} into
@@ -800,15 +793,6 @@ function setVar(aid, sid, vid, value) {
   if (!rec) timer.touched[sid] = true;
   saveTimer();
 }
-function setNotes(aid, sid, text) {
-  if (timer && timer.aid !== aid) return;
-  const rec = dayRecord(aid, sid, recordDay(aid));
-  if (rec) { rec.notes = text.trim(); save(); if (!timer) return; }
-  if (!timer) createTimer(aid, sid);
-  timer.notes[sid] = text;
-  if (!rec) timer.touched[sid] = true;
-  saveTimer();
-}
 
 const actions = {
   async addActivity() {
@@ -979,10 +963,10 @@ const actions = {
           const val = parseVal(v, timer.values[sid]?.[v.id]);
           if (val !== undefined) values[v.id] = val;
         }
-        const secs = Math.round((timer.bySid[sid] || 0) / 1000), notes = (timer.notes[sid] || '').trim();
+        const secs = Math.round((timer.bySid[sid] || 0) / 1000);
         const rec = dayRecord(aid, sid, date);
-        if (rec) { rec.durationSec = (rec.durationSec || 0) + secs; rec.values = values; rec.notes = notes; }
-        else db.sessions.push({ id: uid(), aid, sid, date, start: (timer.startedAt || Date.now()) + n, durationSec: secs, values, notes });
+        if (rec) { rec.durationSec = (rec.durationSec || 0) + secs; rec.values = values; }
+        else db.sessions.push({ id: uid(), aid, sid, date, start: (timer.startedAt || Date.now()) + n, durationSec: secs, values });
         n++;
       }
       timer = null; saveTimer(); syncWakeLock();
@@ -1052,10 +1036,9 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('input', (e) => {
-  const { aid, sid, var: vid, field } = e.target.dataset;
-  if (!aid || sid === undefined) return;
-  if (vid) setVar(aid, sid, vid, e.target.value);
-  else if (field === 'notes') setNotes(aid, sid, e.target.value);
+  const { aid, sid, var: vid } = e.target.dataset;
+  if (!aid || sid === undefined || !vid) return;
+  setVar(aid, sid, vid, e.target.value);
 });
 
 document.addEventListener('change', (e) => {
