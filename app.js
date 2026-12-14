@@ -6,8 +6,9 @@
 
    Data shape (STORE_KEY):
    {
-     activities: [{ id, name, vars: [Var], subs: [{ id, name, vars: [Var] }] }],
+     activities: [{ id, name, vars: [Var], phases: [Phase], subs: [{ id, name, vars: [Var] }] }],
                  Var = { id, name, type: 'number'|'text', unit }
+                 Phase = { id, name, durationSec, color, alarm }  — optional timer phases
                  Activity-level vars are shared by every sub-activity, but their values
                  are still recorded per sub-activity session (keyed by var id).
      sessions:   [{ id, aid, sid, date: 'YYYY-MM-DD', start, durationSec, values: { varId: value }, notes }],
@@ -17,9 +18,11 @@
    }
 
    The in-progress activity session (TIMER_KEY) survives reloads:
-   { aid, sid (current sub), day, running, runStart, startedAt,
+   { aid, sid (current sub), day, running, runStart, startedAt, phaseIdx, phaseMs,
      bySid: { subId: ms }, values: { subId: { varId: value } }, notes: { subId: text }, touched: { subId: true } }
    While the timer runs, time is credited to the currently selected sub-activity.
+   With phases, the timer counts down the current phase; when it runs out the alarm plays,
+   the timer stops, and the next phase (wrapping to the first) waits to be started.
    ===================================================================== */
 
 const STORE_KEY = 'practice-tracker.data.v1';
@@ -58,6 +61,7 @@ function migrateDb(d) {
   const subToAct = {};
   for (const a of d.activities) {
     a.vars ||= [];
+    a.phases ||= [];
     for (const s of a.subs || []) { s.vars ||= []; subToAct[s.id] = a.id; }
   }
   // Daily status used to be per sub-activity; it is now per activity.
@@ -96,6 +100,8 @@ function loadTimer() {
       notes: { [t.sid]: t.notes || '' }, touched: { [t.sid]: true },
     };
   }
+  t.phaseIdx ||= 0;
+  t.phaseMs ||= 0;
   return t;
 }
 let timer = loadTimer();
@@ -107,18 +113,85 @@ const liveMs = () => (timer?.running ? Date.now() - timer.runStart : 0);
 const elapsedMs = () => !timer ? 0 : Object.values(timer.bySid).reduce((t, x) => t + x, 0) + liveMs();
 const subElapsedMs = (sid) => !timer ? 0 : (timer.bySid[sid] || 0) + (timer.sid === sid ? liveMs() : 0);
 
-// Credit the time since runStart to the current sub-activity.
+// Credit the time since runStart to the current sub-activity (and the current phase).
 function settle() {
   if (!timer?.running) return;
-  const now = Date.now();
-  timer.bySid[timer.sid] = (timer.bySid[timer.sid] || 0) + (now - timer.runStart);
+  const now = Date.now(), d = now - timer.runStart;
+  timer.bySid[timer.sid] = (timer.bySid[timer.sid] || 0) + d;
+  timer.phaseMs += d;
   timer.runStart = now;
 }
 function createTimer(aid, sid) {
   timer = {
     aid, sid, day: dayKey(), running: false, runStart: null, startedAt: null,
+    phaseIdx: ui.phaseIdx[aid] || 0, phaseMs: 0,
     bySid: {}, values: { [sid]: lastValues(sid) }, notes: {}, touched: {},
   };
+}
+
+/* ---------- Timer phases ---------- */
+const phasesOf = (aid) => getAct(aid)?.phases || [];
+const phaseName = (p, i) => p.name || `Phase ${i + 1}`;
+function curPhase() {
+  const ps = timer ? phasesOf(timer.aid) : [];
+  return ps.length ? ps[Math.min(timer.phaseIdx, ps.length - 1)] : null;
+}
+const phaseElapsedMs = () => (timer ? timer.phaseMs + liveMs() : 0);
+// Time left in a phase, rounded up so a fresh 5-minute phase shows 05:00.
+const phaseLeftMs = (p, elapsed) => Math.ceil(Math.max(0, p.durationSec * 1000 - elapsed) / 1000) * 1000;
+
+// Called by the tick when the running phase has used up its duration.
+function phaseDone() {
+  const ps = phasesOf(timer.aid), i = Math.min(timer.phaseIdx, ps.length - 1), p = ps[i];
+  // Credit only up to the end of the phase, even if the tab was asleep and we noticed late.
+  const left = Math.max(0, p.durationSec * 1000 - timer.phaseMs);
+  timer.bySid[timer.sid] = (timer.bySid[timer.sid] || 0) + left;
+  timer.running = false; timer.runStart = null;
+  timer.phaseIdx = (i + 1) % ps.length; timer.phaseMs = 0;
+  saveTimer(); syncWakeLock();
+  playAlarm(p.alarm);
+  const next = ps[timer.phaseIdx];
+  toast(`${phaseName(p, i)} finished — ${phaseName(next, timer.phaseIdx)} is next. Tap Start when ready.`);
+  render();
+}
+
+const PHASE_COLORS = [
+  ['#4f8cff', 'Blue'], ['#2fbf71', 'Green'], ['#d9a53a', 'Amber'], ['#e5534b', 'Red'],
+  ['#a371f7', 'Purple'], ['#2bb3b1', 'Teal'], ['#e05ba3', 'Pink'], ['#8b93a1', 'Gray'],
+];
+
+/* ---------- Alarm sounds (synthesised, so no audio files are needed) ---------- */
+let audioCtx = null;
+// Phones only allow sound after a tap, so this is also called from the Start button.
+function audio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  audioCtx ||= new AC();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+function tone(c, freq, at, dur, type = 'sine', vol = 0.3) {
+  const o = c.createOscillator(), g = c.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, at);
+  g.gain.exponentialRampToValueAtTime(vol, at + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+  o.connect(g).connect(c.destination);
+  o.start(at); o.stop(at + dur + 0.05);
+}
+const ALARMS = {
+  chime: { label: 'Chime', play: (c, t) => [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => tone(c, f, t + i * 0.18, 0.7)) },
+  beep: { label: 'Beep', play: (c, t) => { for (let i = 0; i < 3; i++) tone(c, 880, t + i * 0.3, 0.18, 'square', 0.12); } },
+  bell: { label: 'Bell', play: (c, t) => { for (let i = 0; i < 3; i++) { tone(c, 1318.5, t + i * 0.9, 1.4, 'sine', 0.35); tone(c, 2637, t + i * 0.9, 0.7, 'sine', 0.08); } } },
+  buzzer: { label: 'Buzzer', play: (c, t) => { for (let i = 0; i < 4; i++) tone(c, 180, t + i * 0.35, 0.25, 'sawtooth', 0.2); } },
+  vibrate: { label: 'Vibrate only', play: null },
+  none: { label: 'Silent', play: null },
+};
+function playAlarm(key) {
+  const a = ALARMS[key] || ALARMS.chime;
+  if (key !== 'none' && navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 300]);
+  if (!a.play) return;
+  try { const c = audio(); if (c) a.play(c, c.currentTime + 0.05); } catch (e) { /* no sound available */ }
 }
 function switchSub(sid) {
   settle();
@@ -202,7 +275,7 @@ function openModal({ title, message, fields = [], ok = 'Save', danger = false })
         ? `<label>${esc(f.label)}<select name="${f.name}">${f.options.map((o) =>
             `<option value="${esc(o.value)}" ${o.value === f.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select></label>`
         : `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}"
-            ${f.required ? 'required' : ''} autocomplete="off" maxlength="80"></label>`).join('')}
+            ${f.required ? 'required' : ''} ${f.inputmode ? `inputmode="${f.inputmode}"` : ''} autocomplete="off" maxlength="80"></label>`).join('')}
       <div class="modal-actions">
         <button type="button" class="btn" data-cancel>Cancel</button>
         <button type="submit" class="btn ${danger ? 'danger' : 'primary'}">${esc(ok)}</button>
@@ -226,10 +299,35 @@ function openModal({ title, message, fields = [], ok = 'Save', danger = false })
 const confirmBox = (title, message, ok = 'Delete') =>
   openModal({ title, message, ok, danger: true }).then((v) => v !== null);
 
+// Ask for a phase's name, duration, colour and alarm. Re-asks until the duration is valid.
+async function phaseForm(title, p = {}) {
+  let { name = '', durationSec = 0, color = PHASE_COLORS[0][0], alarm = 'chime' } = p;
+  let min = durationSec ? String(Math.floor(durationSec / 60)) : '', sec = durationSec ? String(durationSec % 60) : '';
+  let error = '';
+  for (;;) {
+    const r = await openModal({
+      title, message: error,
+      fields: [
+        { name: 'name', label: 'Name (optional)', value: name, placeholder: 'e.g. Work, Rest, Warm-up' },
+        { name: 'min', label: 'Minutes', value: min, placeholder: '0', inputmode: 'numeric' },
+        { name: 'sec', label: 'Seconds', value: sec, placeholder: '0', inputmode: 'numeric' },
+        { name: 'color', label: 'Colour', type: 'select', value: color, options: PHASE_COLORS.map(([value, label]) => ({ value, label })) },
+        { name: 'alarm', label: 'Alarm when it ends', type: 'select', value: alarm,
+          options: Object.entries(ALARMS).map(([value, a]) => ({ value, label: a.label })) },
+      ],
+    });
+    if (!r) return null;
+    ({ name, min, sec, color, alarm } = r);
+    const total = (parseInt(min, 10) || 0) * 60 + (parseInt(sec, 10) || 0);
+    if (total > 0) return { name, durationSec: total, color, alarm };
+    error = 'Give the phase a duration of at least 1 second.';
+  }
+}
+
 /* =====================================================================
    Views — each returns { title, back, tab, body } or null (redirected)
    ===================================================================== */
-const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKey(), lastSub: {} };
+const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKey(), lastSub: {}, phaseIdx: {} };
 
 const views = {
   home() {
@@ -266,6 +364,11 @@ const views = {
 
     const s = getSub(aid, sid), today = dayKey();
     const running = mine && timer.running, total = mine ? elapsedMs() : 0;
+    const phases = a.phases || [];
+    const pIdx = Math.min(mine ? timer.phaseIdx : (ui.phaseIdx[aid] || 0), Math.max(0, phases.length - 1));
+    const phase = phases[pIdx] || null;
+    const pEl = mine ? phaseElapsedMs() : 0;
+    const started = mine && (total > 0 || pEl > 0);
     const vars = subVars(aid, sid);
     const vals = (mine && timer.values[sid]) || lastValues(sid);
 
@@ -277,6 +380,22 @@ const views = {
           <div class="btn-row">
             <a class="btn" href="#/a/${other.id}">Open ${esc(other.name)}</a>
             <button class="btn danger" data-action="discardSession">Discard it</button>
+          </div>
+        </div>`
+      : phase
+      // Phased timer: count down the current phase, show phases as coloured buttons.
+      ? `<div class="card timer phased" style="--phase:${phase.color}">
+          <div class="phase-label">${esc(phaseName(phase, pIdx))}</div>
+          <div class="timer-display ${running ? 'running' : ''}" data-phase-left>${fmtClock(phaseLeftMs(phase, pEl))}</div>
+          <div class="phase-bar"><span data-phase-bar style="width:${Math.min(100, pEl / (phase.durationSec * 10))}%"></span></div>
+          <div class="muted small" style="margin-bottom:14px">Session total <span data-timer>${fmtClock(total)}</span></div>
+          <div class="phases">${phases.map((p, i) => `<button class="phase-btn ${i === pIdx ? 'current' : ''}" style="--c:${p.color}"
+              data-action="selectPhase" data-aid="${aid}" data-idx="${i}" aria-pressed="${i === pIdx}">
+              <span>${esc(phaseName(p, i))}</span><small>${fmtClock(p.durationSec * 1000)}</small></button>`).join('')}</div>
+          <div class="btn-row">
+            <button class="btn big ${running ? '' : 'primary'}" data-action="timerToggle" data-aid="${aid}" data-sid="${sid}">
+              ${running ? '❚❚ Stop' : pEl ? '▶ Resume' : '▶ Start'}</button>
+            ${started ? '<button class="btn big" data-action="timerReset" style="flex:.5">Reset</button>' : ''}
           </div>
         </div>`
       : `<div class="card timer">
@@ -504,6 +623,24 @@ function setupActivity(aid) {
         <button class="btn small block" data-action="addVar" data-aid="${aid}" data-sid="">+ Add shared variable</button>
       </div>
 
+      <h2>Timer phases</h2>
+      <div class="card">
+        ${(a.phases || []).map((p, i) => `<div class="var-row">
+          <span class="swatch" style="background:${p.color}"></span>
+          <button class="grow var-edit" data-action="editPhase" data-aid="${aid}" data-idx="${i}">
+            ${esc(phaseName(p, i))}
+            <span class="muted small">· ${fmtClock(p.durationSec * 1000)} · ${esc(ALARMS[p.alarm]?.label || 'Chime')}</span>
+          </button>
+          <button class="x-btn" data-action="testAlarm" data-alarm="${p.alarm}" aria-label="Play alarm">🔔</button>
+          ${i ? `<button class="x-btn" data-action="movePhase" data-aid="${aid}" data-idx="${i}" aria-label="Move up">↑</button>` : ''}
+          <button class="x-btn" data-action="deletePhase" data-aid="${aid}" data-idx="${i}" aria-label="Delete phase">✕</button>
+        </div>`).join('')}
+        <p class="muted small" style="margin:${(a.phases || []).length ? '10px' : '0'} 0 0">Optional. The timer counts down each phase,
+          plays its alarm when it ends, then moves to the next phase and waits for you to press Start. After the last phase it goes back to the first.
+          Without phases, the timer simply counts up.</p>
+        <button class="btn small block" data-action="addPhase" data-aid="${aid}">+ Add phase</button>
+      </div>
+
       <div class="btn-row" style="margin-top:28px">
         <button class="btn small" data-action="renameActivity" data-aid="${a.id}">Rename activity</button>
         <button class="btn small danger" data-action="deleteActivity" data-aid="${a.id}">Delete activity</button>
@@ -575,6 +712,13 @@ function renderBanner(view, args) {
 /* ---------- Timer tick + screen wake lock ---------- */
 setInterval(() => {
   if (!timer) return;
+  const p = curPhase();
+  if (p && timer.running && phaseElapsedMs() >= p.durationSec * 1000) { phaseDone(); return; }
+  if (p) {
+    const el = phaseElapsedMs(), left = fmtClock(phaseLeftMs(p, el));
+    document.querySelectorAll('[data-phase-left]').forEach((n) => { if (n.textContent !== left) n.textContent = left; });
+    document.querySelectorAll('[data-phase-bar]').forEach((n) => { n.style.width = `${Math.min(100, el / (p.durationSec * 10))}%`; });
+  }
   const t = fmtClock(elapsedMs());
   document.querySelectorAll('[data-timer]').forEach((el) => { if (el.textContent !== t) el.textContent = t; });
   document.querySelectorAll('[data-subtimer]').forEach((el) => {
@@ -713,6 +857,7 @@ const actions = {
     if (!timer) createTimer(aid, sid);
     if (timer.running) { settle(); timer.running = false; timer.runStart = null; }
     else {
+      audio(); // unlock sound now, while we have a tap, so the phase alarm can play later
       timer.running = true; timer.runStart = Date.now();
       timer.startedAt ||= Date.now();
       timer.touched[timer.sid] = true;
@@ -722,8 +867,41 @@ const actions = {
   async timerReset() {
     if (!await confirmBox('Reset timer?', 'All time in this session goes back to 00:00. Values you entered are kept.', 'Reset')) return;
     timer.bySid = {}; timer.running = false; timer.runStart = null;
+    timer.phaseIdx = 0; timer.phaseMs = 0;
     saveTimer(); syncWakeLock(); render();
   },
+  selectPhase({ aid, idx }) {
+    if (timer && timer.aid !== aid) return;
+    if (timer) { settle(); timer.phaseIdx = Number(idx); timer.phaseMs = 0; saveTimer(); }
+    else ui.phaseIdx[aid] = Number(idx);
+    render();
+  },
+
+  async addPhase({ aid }) {
+    const p = await phaseForm('New phase');
+    if (!p) return;
+    (getAct(aid).phases ||= []).push({ id: uid(), ...p });
+    save(); render();
+  },
+  async editPhase({ aid, idx }) {
+    const p = getAct(aid).phases[idx];
+    const r = await phaseForm('Edit phase', p);
+    if (!r) return;
+    Object.assign(p, r);
+    save(); render();
+  },
+  async deletePhase({ aid, idx }) {
+    const a = getAct(aid), p = a.phases[idx];
+    if (!await confirmBox(`Delete “${phaseName(p, Number(idx))}”?`, 'It will be removed from this activity\'s timer.')) return;
+    a.phases.splice(idx, 1);
+    save(); render();
+  },
+  movePhase({ aid, idx }) {
+    const ps = getAct(aid).phases, i = Number(idx);
+    [ps[i - 1], ps[i]] = [ps[i], ps[i - 1]];
+    save(); render();
+  },
+  testAlarm({ alarm }) { playAlarm(alarm); },
   step({ aid, sid, vid, dir }) {
     const input = document.querySelector(`input[data-var="${vid}"]`);
     const n = (parseFloat(input.value) || 0) + Number(dir);
