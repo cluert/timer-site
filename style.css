@@ -159,6 +159,25 @@ textarea { min-height: 80px; resize: vertical; }
 .chip b { color: var(--muted); font-weight: 500; }
 .notes { margin-top: 6px; font-size: .9rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* ---------- Practice screen ---------- */
+.pill.live { background: rgba(79, 140, 255, .18); color: var(--accent); }
+.pill[data-subtimer] { font-variant-numeric: tabular-nums; }
+.sub-list { padding: 0; overflow: hidden; }
+.sub-item {
+  appearance: none; font: inherit; color: var(--text); background: none; cursor: pointer;
+  width: 100%; min-height: 60px; display: flex; align-items: center; gap: 10px; text-align: left;
+  padding: 12px 14px; border: 0; border-top: 1px solid var(--border); border-left: 4px solid transparent;
+}
+.sub-item:first-child { border-top: 0; }
+.sub-item:active { background: var(--surface-2); }
+.sub-item.current { background: var(--surface-2); border-left-color: var(--accent); }
+.sub-item .grow { display: flex; flex-direction: column; gap: 2px; }
+.sub-name { font-weight: 600; overflow-wrap: anywhere; }
+.recent { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--border); }
+.recent-item { padding: 8px 0; }
+.recent-item + .recent-item { border-top: 1px dashed var(--border); }
+input:disabled, .btn:disabled { opacity: .45; cursor: not-allowed; }
+
 /* ---------- Timer ---------- */
 .timer { text-align: center; padding: 26px 14px 16px; }
 .timer-display {

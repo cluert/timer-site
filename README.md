@@ -12,11 +12,13 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
   sub-activity, or as **shared variables** on an activity so every sub-activity under it gets them —
   values are still recorded separately for each sub-activity.
   New sessions are pre-filled with the last values, and number fields have −/+ buttons.
-- **Done / Skipped** toggle for each sub-activity per day (tap again to clear).
-  Saving a session marks the day done automatically.
-- **Session timer** with start/stop/reset. It is timestamp-based, so it keeps counting
-  correctly if the phone locks or the tab reloads, and it keeps the screen awake while running
-  (where the browser supports it).
+- **One practice screen per activity**: the session timer at the top, the selected sub-activity's
+  variables, notes and recent entries below it, and the list of sub-activities at the bottom. Tap a
+  sub-activity to switch to it; while the timer runs, time is credited to whichever one is selected.
+  **Finish** saves an entry for each sub-activity you practised and marks the activity done for today.
+- **Done / Skipped** for each activity per day (tap again to clear).
+- The timer is timestamp-based, so it keeps counting correctly if the phone locks or the tab
+  reloads, and it keeps the screen awake while running (where the browser supports it).
 - **Calendar** with completed / partly skipped / skipped days, per-activity filter,
   monthly totals, current streak, and editing of any day's marks.
 - **Export / import** a JSON backup.

@@ -11,10 +11,15 @@
                  Activity-level vars are shared by every sub-activity, but their values
                  are still recorded per sub-activity session (keyed by var id).
      sessions:   [{ id, aid, sid, date: 'YYYY-MM-DD', start, durationSec, values: { varId: value }, notes }],
-     status:     { 'YYYY-MM-DD': { subId: 'done' | 'skipped' } }
+                 One record per sub-activity practised in an activity session.
+     status:     { 'YYYY-MM-DD': { activityId: 'done' | 'skipped' } }
+                 Daily completion is tracked per activity.
    }
-   The in-progress session (timer) is stored separately under TIMER_KEY so it
-   survives page reloads and phones killing the tab in the background.
+
+   The in-progress activity session (TIMER_KEY) survives reloads:
+   { aid, sid (current sub), day, running, runStart, startedAt,
+     bySid: { subId: ms }, values: { subId: { varId: value } }, notes: { subId: text }, touched: { subId: true } }
+   While the timer runs, time is credited to the currently selected sub-activity.
    ===================================================================== */
 
 const STORE_KEY = 'practice-tracker.data.v1';
@@ -29,6 +34,7 @@ const pad = (n) => String(n).padStart(2, '0');
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const parseDay = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 function fmtClock(ms) {
   const t = Math.floor(ms / 1000), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
@@ -46,10 +52,30 @@ function fmtDate(k, opts = { weekday: 'short', month: 'short', day: 'numeric' })
 }
 
 /* ---------- Storage ---------- */
+// Brings older saved data up to date. Safe to run on every load.
+function migrateDb(d) {
+  d = { activities: [], sessions: [], status: {}, ...d };
+  const subToAct = {};
+  for (const a of d.activities) {
+    a.vars ||= [];
+    for (const s of a.subs || []) { s.vars ||= []; subToAct[s.id] = a.id; }
+  }
+  // Daily status used to be per sub-activity; it is now per activity.
+  // A day counts as done for the activity if any of its sub-activities was done.
+  for (const [k, day] of Object.entries(d.status || {})) {
+    const out = {};
+    for (const [id, v] of Object.entries(day)) {
+      const aid = subToAct[id] || id;
+      if (out[aid] !== 'done') out[aid] = v;
+    }
+    d.status[k] = out;
+  }
+  return d;
+}
 function loadDb() {
   try {
     const d = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (d && Array.isArray(d.activities)) return { activities: [], sessions: [], status: {}, ...d };
+    if (d && Array.isArray(d.activities)) return migrateDb(d);
   } catch (e) { /* fall through */ }
   return { activities: [], sessions: [], status: {} };
 }
@@ -59,12 +85,48 @@ function save() {
   catch (e) { toast('Could not save — storage may be full or disabled.'); }
 }
 
-let timer = (() => { try { return JSON.parse(localStorage.getItem(TIMER_KEY)); } catch (e) { return null; } })();
+function loadTimer() {
+  let t;
+  try { t = JSON.parse(localStorage.getItem(TIMER_KEY)); } catch (e) { return null; }
+  if (!t) return null;
+  if (!t.bySid) { // older single-sub-activity session format
+    t = {
+      aid: t.aid, sid: t.sid, day: t.day, running: t.running, runStart: t.runStart, startedAt: t.startedAt || null,
+      bySid: { [t.sid]: t.elapsed || 0 }, values: { [t.sid]: t.values || {} },
+      notes: { [t.sid]: t.notes || '' }, touched: { [t.sid]: true },
+    };
+  }
+  return t;
+}
+let timer = loadTimer();
 function saveTimer() {
   if (timer) localStorage.setItem(TIMER_KEY, JSON.stringify(timer));
   else localStorage.removeItem(TIMER_KEY);
 }
-const elapsedMs = () => !timer ? 0 : timer.elapsed + (timer.running ? Date.now() - timer.runStart : 0);
+const liveMs = () => (timer?.running ? Date.now() - timer.runStart : 0);
+const elapsedMs = () => !timer ? 0 : Object.values(timer.bySid).reduce((t, x) => t + x, 0) + liveMs();
+const subElapsedMs = (sid) => !timer ? 0 : (timer.bySid[sid] || 0) + (timer.sid === sid ? liveMs() : 0);
+
+// Credit the time since runStart to the current sub-activity.
+function settle() {
+  if (!timer?.running) return;
+  const now = Date.now();
+  timer.bySid[timer.sid] = (timer.bySid[timer.sid] || 0) + (now - timer.runStart);
+  timer.runStart = now;
+}
+function createTimer(aid, sid) {
+  timer = {
+    aid, sid, day: dayKey(), running: false, runStart: null, startedAt: null,
+    bySid: {}, values: { [sid]: lastValues(sid) }, notes: {}, touched: {},
+  };
+}
+function switchSub(sid) {
+  settle();
+  timer.sid = sid;
+  timer.values[sid] ||= lastValues(sid);
+  if (timer.running) timer.touched[sid] = true;
+  saveTimer();
+}
 
 // Ask the browser not to evict our data under storage pressure (best effort).
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
@@ -72,16 +134,11 @@ if (navigator.storage && navigator.storage.persist) navigator.storage.persist().
 /* ---------- Lookups ---------- */
 const getAct = (aid) => db.activities.find((a) => a.id === aid);
 const getSub = (aid, sid) => getAct(aid)?.subs.find((s) => s.id === sid);
-function subIndex() {
-  const idx = {};
-  for (const a of db.activities) for (const s of a.subs) idx[s.id] = { act: a, sub: s };
-  return idx;
-}
-const getStatus = (date, sid) => db.status[date]?.[sid] || null;
-function setStatus(date, sid, val, force = false) {
+const getStatus = (date, aid) => db.status[date]?.[aid] || null;
+function setStatus(date, aid, val, force = false) {
   const day = db.status[date] || (db.status[date] = {});
-  if (!force && day[sid] === val) delete day[sid];
-  else day[sid] = val;
+  if (!force && day[aid] === val) delete day[aid];
+  else day[aid] = val;
   if (!Object.keys(day).length) delete db.status[date];
   save();
 }
@@ -100,10 +157,10 @@ const varOwner = (aid, sid) => (sid ? getSub(aid, sid) : getAct(aid));
 function empty(title, text) {
   return `<div class="empty"><strong>${esc(title)}</strong>${esc(text)}</div>`;
 }
-function statusToggle(date, sid) {
-  const s = getStatus(date, sid);
+function statusToggle(date, aid) {
+  const s = getStatus(date, aid);
   const b = (val, label) => `<button class="seg-btn ${s === val ? `on ${val}` : ''}" data-action="setStatus"
-    data-date="${date}" data-sid="${sid}" data-val="${val}" aria-pressed="${s === val}">${label}</button>`;
+    data-date="${date}" data-aid="${aid}" data-val="${val}" aria-pressed="${s === val}">${label}</button>`;
   return `<div class="seg">${b('done', '✓ Done')}${b('skipped', '✕ Skipped')}</div>`;
 }
 function valueChips(vars, values) {
@@ -111,6 +168,19 @@ function valueChips(vars, values) {
     .filter((v) => values?.[v.id] !== undefined && values[v.id] !== '')
     .map((v) => `<span class="chip"><b>${esc(v.name)}:</b> ${esc(values[v.id])}${v.unit ? ' ' + esc(v.unit) : ''}</span>`);
   return chips.length ? `<div class="chips">${chips.join('')}</div>` : '';
+}
+function varInput(v, aid, sid, value, disabled) {
+  const ids = `data-aid="${aid}" data-sid="${sid}"`, dis = disabled ? 'disabled' : '';
+  const val = esc(value ?? '');
+  if (v.type === 'number') {
+    return `<label>${esc(varLabel(v))}
+      <div class="stepper">
+        <button type="button" class="btn" data-action="step" ${ids} data-vid="${v.id}" data-dir="-1" aria-label="Decrease" ${dis}>−</button>
+        <input type="number" inputmode="decimal" step="any" ${ids} data-var="${v.id}" value="${val}" ${dis}>
+        <button type="button" class="btn" data-action="step" ${ids} data-vid="${v.id}" data-dir="1" aria-label="Increase" ${dis}>+</button>
+      </div></label>`;
+  }
+  return `<label>${esc(varLabel(v))}<input type="text" ${ids} data-var="${v.id}" value="${val}" autocomplete="off" ${dis}></label>`;
 }
 let toastTimer;
 function toast(msg) {
@@ -159,84 +229,114 @@ const confirmBox = (title, message, ok = 'Delete') =>
 /* =====================================================================
    Views — each returns { title, back, tab, body } or null (redirected)
    ===================================================================== */
-const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKey() };
+const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKey(), lastSub: {} };
 
 const views = {
   home() {
     if (!db.activities.length) return redirect('#/setup', 'Create your first activity to get started.');
     const today = dayKey();
     const list = db.activities.map((a) => {
-      const total = a.subs.length;
-      const done = a.subs.filter((s) => getStatus(today, s.id) === 'done').length;
+      const st = getStatus(today, a.id);
+      const pill = timer?.aid === a.id ? '<span class="pill live">● In progress</span>'
+        : st === 'done' ? '<span class="pill done">✓ Done</span>'
+        : st === 'skipped' ? '<span class="pill skipped">Skipped</span>' : '';
       return `<a class="card row" href="#/a/${a.id}">
         <div class="grow">
           <div class="card-title">${esc(a.name)}</div>
-          <div class="muted small">${total} sub-activit${total === 1 ? 'y' : 'ies'}</div>
+          <div class="muted small">${a.subs.length ? esc(a.subs.map((s) => s.name).join(', ')) : 'No sub-activities yet'}</div>
         </div>
-        ${total ? `<span class="pill ${done === total ? 'done' : ''}">${done}/${total} today</span>` : ''}
+        ${pill}
         <span class="chev">›</span>
       </a>`;
     }).join('');
-    return {
-      title: 'Activities', tab: 'home',
-      body: list,
-    };
+    return { title: 'Activities', tab: 'home', body: list };
   },
 
-  a(aid) {
+  /* Combined practice screen: timer → current sub-activity → today → sub-activity list */
+  a(aid, sidArg) {
     const a = getAct(aid);
     if (!a) return redirect('#/');
     if (!a.subs.length) return redirect(`#/setup/a/${aid}`, `Add a sub-activity to “${a.name}” first.`);
-    const today = dayKey();
-    const list = a.subs.map((s) => {
-      const last = subSessions(s.id)[0];
-      return `<div class="card sub-card">
-        <a class="link row" href="#/s/${a.id}/${s.id}">
-          <div class="grow">
-            <div class="card-title">${esc(s.name)}</div>
-            <div class="muted small">${last ? `Last: ${fmtDate(last.date)} · ${fmtDur(last.durationSec)}` : 'No sessions yet'}</div>
-          </div>
-          <span class="chev">›</span>
-        </a>
-        ${statusToggle(today, s.id)}
-      </div>`;
-    }).join('');
-    return {
-      title: a.name, back: '#/', tab: 'home',
-      body: `<h2>Today · ${fmtDate(today)}</h2>${list}`,
-    };
-  },
+    const mine = !!timer && timer.aid === aid;
+    const other = timer && !mine ? getAct(timer.aid) : null;
+    const has = (id) => a.subs.some((s) => s.id === id);
+    const sid = [sidArg, mine ? timer.sid : null, ui.lastSub[aid]].find(has) || a.subs[0].id;
+    ui.lastSub[aid] = sid;
+    if (mine && timer.sid !== sid) switchSub(sid);
 
-  s(aid, sid) {
-    const a = getAct(aid), s = getSub(aid, sid);
-    if (!s) return redirect(a ? `#/a/${aid}` : '#/');
-    const today = dayKey();
-    const active = timer && timer.sid === sid;
-    const sessions = subSessions(sid);
-    const history = sessions.slice(0, 50).map((x) => `<div class="card">
+    const s = getSub(aid, sid), today = dayKey();
+    const running = mine && timer.running, total = mine ? elapsedMs() : 0;
+    const vars = subVars(aid, sid);
+    const vals = (mine && timer.values[sid]) || lastValues(sid);
+
+    const timerCard = other
+      ? `<div class="card">
+          <h3>Another session is in progress</h3>
+          <p class="muted small">${esc(other.name)} — <span data-timer>${fmtClock(elapsedMs())}</span>.
+            Finish or discard it before practising ${esc(a.name)}.</p>
+          <div class="btn-row">
+            <a class="btn" href="#/a/${other.id}">Open ${esc(other.name)}</a>
+            <button class="btn danger" data-action="discardSession">Discard it</button>
+          </div>
+        </div>`
+      : `<div class="card timer">
+          <div class="timer-display ${running ? 'running' : ''}" data-timer>${fmtClock(total)}</div>
+          <div class="btn-row">
+            <button class="btn big ${running ? '' : 'primary'}" data-action="timerToggle" data-aid="${aid}" data-sid="${sid}">
+              ${running ? '❚❚ Stop' : total ? '▶ Resume' : '▶ Start'}</button>
+            ${total ? '<button class="btn big" data-action="timerReset" style="flex:.5">Reset</button>' : ''}
+          </div>
+        </div>`;
+
+    const recent = subSessions(sid).slice(0, 3).map((x) => `<div class="recent-item">
         <div class="row">
-          <div class="grow"><strong>${fmtDate(x.date)}</strong> <span class="muted">· ${fmtDur(x.durationSec)}</span></div>
+          <div class="grow small"><strong>${fmtDate(x.date)}</strong> <span class="muted">· ${fmtDur(x.durationSec)}</span></div>
           <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete session">✕</button>
         </div>
-        ${valueChips(subVars(aid, sid), x.values)}
+        ${valueChips(vars, x.values)}
         ${x.notes ? `<div class="notes">${esc(x.notes)}</div>` : ''}
       </div>`).join('');
-    const totalSec = sessions.reduce((t, x) => t + (x.durationSec || 0), 0);
+
+    const current = `<div class="card">
+        <div class="row" style="margin-bottom:12px">
+          <h3 class="grow" style="margin:0">${esc(s.name)}</h3>
+          ${mine && timer.touched[sid] ? `<span class="pill done" data-subtimer="${sid}">${fmtClock(subElapsedMs(sid))}</span>` : ''}
+        </div>
+        ${vars.map((v) => varInput(v, aid, sid, vals[v.id], !!other)).join('')
+          || `<p class="muted small">No variables. <a href="#/setup/s/${aid}/${sid}" style="color:var(--accent)">Add some in Setup</a>.</p>`}
+        ${other ? '' : `<label>Notes<textarea data-field="notes" data-aid="${aid}" data-sid="${sid}" placeholder="Optional">${esc(mine ? timer.notes[sid] || '' : '')}</textarea></label>`}
+        ${recent ? `<div class="recent"><div class="muted small">Recent</div>${recent}</div>` : ''}
+      </div>`;
+
+    const actionsHtml = other ? '' : `<button class="btn success block big" data-action="finishSession" data-aid="${aid}">✓ Finish &amp; mark today done</button>
+      ${mine ? '<button class="btn ghost block" data-action="discardSession">Discard session</button>' : ''}`;
+
+    const list = a.subs.map((x) => {
+      const last = subSessions(x.id)[0];
+      return `<button class="sub-item ${x.id === sid ? 'current' : ''}" data-action="selectSub" data-aid="${aid}" data-sid="${x.id}">
+        <span class="grow">
+          <span class="sub-name">${esc(x.name)}</span>
+          <span class="muted small">${last ? `Last: ${fmtDate(last.date)}` : 'Not practised yet'}</span>
+        </span>
+        ${mine && timer.touched[x.id] ? `<span class="pill done" data-subtimer="${x.id}">${fmtClock(subElapsedMs(x.id))}</span>` : ''}
+      </button>`;
+    }).join('');
 
     return {
-      title: s.name, back: `#/a/${aid}`, tab: 'home',
-      body: `<div class="card">
+      title: a.name, back: '#/', tab: 'home',
+      body: `${timerCard}${current}${actionsHtml}
+        <div class="card" style="margin-top:22px">
           <h3>Today · ${fmtDate(today)}</h3>
-          ${statusToggle(today, sid)}
+          ${statusToggle(today, aid)}
         </div>
-        <button class="btn ${active ? 'success' : 'primary'} block big" data-action="startSession" data-aid="${aid}" data-sid="${sid}">
-          ${active ? '▶ Resume session' : '▶ Start practice session'}
-        </button>
-
-        <h2>History${sessions.length ? ` · ${sessions.length} session${sessions.length === 1 ? '' : 's'} · ${fmtDur(totalSec)}` : ''}</h2>
-        ${history || '<p class="muted small" style="margin:0 4px">No sessions recorded yet.</p>'}`,
+        <h2>Sub-activities</h2>
+        <div class="card sub-list">${list}</div>`,
     };
   },
+
+  // Old addresses from earlier versions now open the combined screen.
+  s(aid, sid) { return redirect(`#/a/${aid}/${sid}`); },
+  session(aid, sid) { return redirect(`#/a/${aid}/${sid}`); },
 
   /* ---------- Setup tab: all configuration lives here ---------- */
   setup(kind, aid, sid) {
@@ -257,56 +357,18 @@ const views = {
     };
   },
 
-  session(aid, sid) {
-    const s = getSub(aid, sid);
-    if (!s) return redirect('#/');
-    if (!timer || timer.sid !== sid) return redirect(`#/s/${aid}/${sid}`);
-    const running = timer.running;
-
-    const inputs = subVars(aid, sid).map((v) => {
-      const val = esc(timer.values[v.id] ?? '');
-      if (v.type === 'number') {
-        return `<label>${esc(varLabel(v))}
-          <div class="stepper">
-            <button type="button" class="btn" data-action="step" data-vid="${v.id}" data-dir="-1" aria-label="Decrease">−</button>
-            <input type="number" inputmode="decimal" step="any" data-var="${v.id}" value="${val}">
-            <button type="button" class="btn" data-action="step" data-vid="${v.id}" data-dir="1" aria-label="Increase">+</button>
-          </div></label>`;
-      }
-      return `<label>${esc(varLabel(v))}<input type="text" data-var="${v.id}" value="${val}" autocomplete="off"></label>`;
-    }).join('');
-
-    return {
-      title: s.name, back: `#/s/${aid}/${sid}`, tab: 'home',
-      body: `<div class="card timer">
-          <div class="timer-display ${running ? 'running' : ''}" data-timer>${fmtClock(elapsedMs())}</div>
-          <div class="btn-row">
-            <button class="btn big ${running ? '' : 'primary'}" data-action="timerToggle">${running ? '❚❚ Stop' : (timer.elapsed ? '▶ Resume' : '▶ Start')}</button>
-            <button class="btn big" data-action="timerReset" style="flex:.5">Reset</button>
-          </div>
-        </div>
-        <div class="card">
-          <h3>This session</h3>
-          ${inputs || `<p class="muted small">No variables yet. <a href="#/setup/s/${aid}/${sid}" style="color:var(--accent)">Add some in Setup</a> to track reps, weights, subjects…</p>`}
-          <label>Notes<textarea data-field="notes" placeholder="Optional">${esc(timer.notes || '')}</textarea></label>
-        </div>
-        <button class="btn success block big" data-action="saveSession">✓ Save session &amp; mark done</button>
-        <button class="btn ghost block" data-action="discardSession">Discard session</button>`,
-    };
-  },
-
   calendar() {
     const now = new Date();
     if (ui.calYear === null) { ui.calYear = now.getFullYear(); ui.calMonth = now.getMonth(); }
     if (ui.calFilter !== 'all' && !getAct(ui.calFilter)) ui.calFilter = 'all';
     const y = ui.calYear, m = ui.calMonth, f = ui.calFilter;
-    const idx = subIndex(), today = dayKey();
-    const inFilter = (sid) => idx[sid] && (f === 'all' || idx[sid].act.id === f);
+    const today = dayKey();
+    const inFilter = (aid) => !!getAct(aid) && (f === 'all' || aid === f);
 
     const dayStats = (k) => {
       let done = 0, skipped = 0;
-      for (const [sid, v] of Object.entries(db.status[k] || {})) {
-        if (!inFilter(sid)) continue;
+      for (const [aid, v] of Object.entries(db.status[k] || {})) {
+        if (!inFilter(aid)) continue;
         if (v === 'done') done++; else if (v === 'skipped') skipped++;
       }
       return { done, skipped };
@@ -325,37 +387,35 @@ const views = {
       else if (st.done) cls = 'done';
       else if (st.skipped) cls = 'skipped';
       if (st.done) doneDays++; else if (st.skipped) skippedDays++;
+      const cnt = f === 'all' && (st.done || st.skipped)
+        ? `<span class="cnt">${[st.done && `${st.done}✓`, st.skipped && `${st.skipped}✕`].filter(Boolean).join(' ')}</span>` : '';
       cells += `<button class="cal-day ${cls} ${k === today ? 'today' : ''} ${k === ui.calSelected ? 'selected' : ''} ${k > today ? 'future' : ''}"
-        data-action="selectDay" data-date="${k}" aria-label="${fmtDate(k)}">
-        ${d}${st.done || st.skipped ? `<span class="cnt">${[st.done && `${st.done}✓`, st.skipped && `${st.skipped}✕`].filter(Boolean).join(' ')}</span>` : ''}</button>`;
+        data-action="selectDay" data-date="${k}" aria-label="${fmtDate(k)}">${d}${cnt}</button>`;
     }
 
     // Month session totals
     const monthPrefix = `${y}-${pad(m + 1)}`;
-    const monthSessions = db.sessions.filter((x) => x.date.startsWith(monthPrefix) && inFilter(x.sid));
+    const monthSessions = db.sessions.filter((x) => x.date.startsWith(monthPrefix) && inFilter(x.aid));
     const monthSec = monthSessions.reduce((t, x) => t + (x.durationSec || 0), 0);
 
-    // Current streak of days with at least one "done"
+    // Current streak of days with at least one activity done
     let streak = 0;
     const cur = new Date();
     if (!dayStats(dayKey(cur)).done) cur.setDate(cur.getDate() - 1);
     while (dayStats(dayKey(cur)).done) { streak++; cur.setDate(cur.getDate() - 1); }
 
-    // Selected day details
+    // Selected day details: activity status + what was practised
     const sel = ui.calSelected;
-    const acts = db.activities.filter((a) => f === 'all' || a.id === f);
-    const details = acts.filter((a) => a.subs.length).map((a) => `<div class="card">
-        <h3>${esc(a.name)}</h3>
-        ${a.subs.map((s) => {
-          const ses = db.sessions.filter((x) => x.sid === s.id && x.date === sel);
-          return `<div class="day-sub">
-            <div class="row"><div class="grow">${esc(s.name)}</div>
-              ${ses.length ? `<span class="muted small">${ses.length}× · ${fmtDur(ses.reduce((t, x) => t + x.durationSec, 0))}</span>` : ''}</div>
-            ${ses.map((x) => valueChips(subVars(a.id, s.id), x.values)).join('')}
-            ${statusToggle(sel, s.id)}
-          </div>`;
-        }).join('')}
-      </div>`).join('');
+    const details = db.activities.filter((a) => f === 'all' || a.id === f).map((a) => {
+      const rows = db.sessions.filter((x) => x.aid === a.id && x.date === sel).map((x) => {
+        const s = getSub(a.id, x.sid);
+        return s ? `<div class="day-sub">
+            <div class="row"><div class="grow">${esc(s.name)}</div><span class="muted small">${fmtDur(x.durationSec)}</span></div>
+            ${valueChips(subVars(a.id, s.id), x.values)}
+          </div>` : '';
+      }).join('');
+      return `<div class="card"><h3>${esc(a.name)}</h3>${statusToggle(sel, a.id)}${rows}</div>`;
+    }).join('');
 
     return {
       title: 'Calendar', tab: 'calendar',
@@ -373,18 +433,18 @@ const views = {
           <div class="cal-grid">${cells}</div>
           <div class="legend">
             <span><i style="background:var(--done)"></i>Completed</span>
-            <span><i style="background:var(--partial)"></i>Some skipped</span>
+            ${f === 'all' ? '<span><i style="background:var(--partial)"></i>Some skipped</span>' : ''}
             <span><i style="background:var(--skip)"></i>Skipped</span>
           </div>
         </div>
         <div class="stats">
           <div class="stat"><div class="num">${doneDays}</div><div class="lbl">days practiced</div></div>
           <div class="stat"><div class="num">${skippedDays}</div><div class="lbl">days skipped</div></div>
-          <div class="stat"><div class="num">${fmtDur(monthSec)}</div><div class="lbl">${monthSessions.length} timed session${monthSessions.length === 1 ? '' : 's'}</div></div>
+          <div class="stat"><div class="num">${fmtDur(monthSec)}</div><div class="lbl">practice time</div></div>
           <div class="stat"><div class="num">${streak}</div><div class="lbl">day streak</div></div>
         </div>
         <h2>${fmtDate(sel, { weekday: 'long', month: 'long', day: 'numeric' })}</h2>
-        ${details || empty('Nothing to show', 'Add activities and sub-activities first.')}`,
+        ${details || empty('Nothing to show', 'Add activities in Setup first.')}`,
     };
   },
 
@@ -398,7 +458,7 @@ const views = {
           so data does not sync between devices or browsers.</p>
           <p class="muted small">Clearing site data — or, on iPhone, not opening the site for several weeks — can erase it.
           Adding the page to your Home Screen helps, and exporting a backup now and then is the safest option.</p>
-          <p class="small">${nAct} activities · ${nSes} sessions saved</p>
+          <p class="small">${plural(nAct, 'activity', 'activities')} · ${plural(nSes, 'session', 'sessions')} saved</p>
         </div>
         <button class="btn primary block" data-action="exportData">⇩ Export backup (.json)</button>
         <button class="btn block" data-action="importData">⇧ Import backup</button>
@@ -470,7 +530,7 @@ function setupSub(aid, sid) {
         ${varRows(s.vars, aid, sid) || '<p class="muted small">Optional. Variables are filled in with each session — e.g. “Reps”, “Weight”, or “Subject”.</p>'}
         <button class="btn small block" data-action="addVar" data-aid="${aid}" data-sid="${sid}">+ Add variable</button>
       </div>
-      <a class="btn block" href="#/s/${aid}/${sid}">Go to ${esc(s.name)} ›</a>
+      <a class="btn block" href="#/a/${aid}/${sid}">Practise ${esc(s.name)} ›</a>
       <div class="btn-row" style="margin-top:28px">
         <button class="btn small" data-action="renameSub" data-aid="${aid}" data-sid="${sid}">Rename</button>
         <button class="btn small danger" data-action="deleteSub" data-aid="${aid}" data-sid="${sid}">Delete</button>
@@ -493,21 +553,23 @@ function render() {
   if (out.back) back.href = out.back;
   $('#main').innerHTML = out.body;
   document.querySelectorAll('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === out.tab));
-  renderBanner(view);
+  renderBanner(view, args);
   if (location.hash !== lastHash) { window.scrollTo(0, 0); lastHash = location.hash; }
 }
 window.addEventListener('hashchange', render);
 
-function renderBanner(view) {
+// Shows the running session on every screen except that activity's own.
+function renderBanner(view, args) {
   const banner = $('#banner');
-  const show = timer && view !== 'session' && getSub(timer.aid, timer.sid);
+  const act = timer && getAct(timer.aid);
+  const show = act && !(view === 'a' && args[0] === timer.aid);
   banner.hidden = !show;
   document.body.classList.toggle('has-banner', !!show);
   if (!show) return;
   const s = getSub(timer.aid, timer.sid);
-  banner.href = `#/session/${timer.aid}/${timer.sid}`;
+  banner.href = `#/a/${timer.aid}/${timer.sid}`;
   banner.innerHTML = `<span class="rec ${timer.running ? '' : 'paused'}"></span>
-    <span class="grow">${esc(s.name)} — <span data-timer>${fmtClock(elapsedMs())}</span></span><strong>Open ›</strong>`;
+    <span class="grow">${esc(act.name)}${s ? ` · ${esc(s.name)}` : ''} — <span data-timer>${fmtClock(elapsedMs())}</span></span><strong>Open ›</strong>`;
 }
 
 /* ---------- Timer tick + screen wake lock ---------- */
@@ -515,6 +577,10 @@ setInterval(() => {
   if (!timer) return;
   const t = fmtClock(elapsedMs());
   document.querySelectorAll('[data-timer]').forEach((el) => { if (el.textContent !== t) el.textContent = t; });
+  document.querySelectorAll('[data-subtimer]').forEach((el) => {
+    const v = fmtClock(subElapsedMs(el.dataset.subtimer));
+    if (el.textContent !== v) el.textContent = v;
+  });
 }, 250);
 
 let wakeLock = null;
@@ -531,6 +597,15 @@ document.addEventListener('visibilitychange', () => { syncWakeLock(); if (docume
    Actions (event delegation on [data-action])
    ===================================================================== */
 const nameField = (label, value, placeholder) => [{ name: 'name', label, value, placeholder, required: true }];
+
+// Record a value for a sub-activity in the current session, starting one if needed.
+function setVar(aid, sid, vid, value) {
+  if (timer && timer.aid !== aid) return;
+  if (!timer) createTimer(aid, sid);
+  (timer.values[sid] ||= lastValues(sid))[vid] = value;
+  timer.touched[sid] = true;
+  saveTimer();
+}
 
 const actions = {
   async addActivity() {
@@ -549,8 +624,13 @@ const actions = {
   async deleteActivity({ aid }) {
     const a = getAct(aid);
     if (!await confirmBox(`Delete “${a.name}”?`, 'This removes all of its sub-activities, sessions and calendar marks. It cannot be undone.')) return;
-    for (const s of a.subs) removeSubData(s.id);
+    db.sessions = db.sessions.filter((x) => x.aid !== aid);
+    for (const k of Object.keys(db.status)) {
+      delete db.status[k][aid];
+      if (!Object.keys(db.status[k]).length) delete db.status[k];
+    }
     db.activities = db.activities.filter((x) => x.id !== aid);
+    if (timer?.aid === aid) { timer = null; saveTimer(); syncWakeLock(); }
     save(); location.hash = '#/setup';
   },
   async addSub({ aid }) {
@@ -568,9 +648,16 @@ const actions = {
   },
   async deleteSub({ aid, sid }) {
     const a = getAct(aid), s = getSub(aid, sid);
-    if (!await confirmBox(`Delete “${s.name}”?`, 'This removes its sessions and calendar marks. It cannot be undone.')) return;
-    removeSubData(sid);
+    if (!await confirmBox(`Delete “${s.name}”?`, 'This removes its session history. It cannot be undone.')) return;
+    db.sessions = db.sessions.filter((x) => x.sid !== sid);
     a.subs = a.subs.filter((x) => x.id !== sid);
+    if (timer?.aid === aid) {
+      if (timer.sid === sid && timer.running) timer.runStart = Date.now();
+      for (const k of ['bySid', 'values', 'notes', 'touched']) delete timer[k][sid];
+      if (timer.sid === sid) timer.sid = a.subs[0]?.id;
+      if (!timer.sid) timer = null;
+      saveTimer(); syncWakeLock();
+    }
     save(); location.hash = `#/setup/a/${aid}`;
   },
   async addVar({ aid, sid }) {
@@ -613,63 +700,66 @@ const actions = {
     owner.vars = owner.vars.filter((x) => x.id !== vid);
     save(); render();
   },
-  setStatus({ date, sid, val }) { setStatus(date, sid, val); render(); },
+  setStatus({ date, aid, val }) { setStatus(date, aid, val); render(); },
 
-  async startSession({ aid, sid }) {
-    if (timer && timer.sid !== sid && getSub(timer.aid, timer.sid)) {
-      const other = getSub(timer.aid, timer.sid);
-      if (!await confirmBox('Session already in progress',
-        `You have an unsaved “${other.name}” session (${fmtClock(elapsedMs())}). Discard it and start a new one?`, 'Discard & start')) return;
-      timer = null;
-    }
-    if (!timer || timer.sid !== sid) {
-      timer = { aid, sid, day: dayKey(), elapsed: 0, running: false, runStart: null, values: lastValues(sid), notes: '' };
-      saveTimer();
-    }
-    location.hash = `#/session/${aid}/${sid}`;
+  selectSub({ aid, sid }) {
+    if (timer?.aid === aid) switchSub(sid);
+    ui.lastSub[aid] = sid;
+    const h = `#/a/${aid}/${sid}`;
+    if (location.hash === h) render(); else location.replace(h);
   },
-  timerToggle() {
-    if (timer.running) { timer.elapsed += Date.now() - timer.runStart; timer.running = false; timer.runStart = null; }
-    else { timer.running = true; timer.runStart = Date.now(); if (!timer.startedAt) timer.startedAt = Date.now(); }
+  timerToggle({ aid, sid }) {
+    if (timer && timer.aid !== aid) return;
+    if (!timer) createTimer(aid, sid);
+    if (timer.running) { settle(); timer.running = false; timer.runStart = null; }
+    else {
+      timer.running = true; timer.runStart = Date.now();
+      timer.startedAt ||= Date.now();
+      timer.touched[timer.sid] = true;
+    }
     saveTimer(); syncWakeLock(); render();
   },
   async timerReset() {
-    if (elapsedMs() > 0 && !await confirmBox('Reset timer?', 'The timer will go back to 00:00.', 'Reset')) return;
-    timer.elapsed = 0; timer.running = false; timer.runStart = null;
+    if (!await confirmBox('Reset timer?', 'All time in this session goes back to 00:00. Values you entered are kept.', 'Reset')) return;
+    timer.bySid = {}; timer.running = false; timer.runStart = null;
     saveTimer(); syncWakeLock(); render();
   },
-  step({ vid, dir }) {
-    const input = document.querySelector(`[data-var="${vid}"]`);
+  step({ aid, sid, vid, dir }) {
+    const input = document.querySelector(`input[data-var="${vid}"]`);
     const n = (parseFloat(input.value) || 0) + Number(dir);
     input.value = Math.round(n * 1000) / 1000;
-    timer.values[vid] = input.value; saveTimer();
+    setVar(aid, sid, vid, input.value);
   },
-  saveSession() {
-    const values = {};
-    for (const v of subVars(timer.aid, timer.sid)) {
-      const raw = String(timer.values[v.id] ?? '').trim();
-      if (raw !== '') values[v.id] = v.type === 'number' && !isNaN(Number(raw)) ? Number(raw) : raw;
+  finishSession({ aid }) {
+    let n = 0, date = dayKey();
+    if (timer?.aid === aid) {
+      settle();
+      date = timer.day || date;
+      for (const s of getAct(aid).subs) {
+        if (!timer.touched[s.id]) continue;
+        const values = {};
+        for (const v of subVars(aid, s.id)) {
+          const raw = String(timer.values[s.id]?.[v.id] ?? '').trim();
+          if (raw !== '') values[v.id] = v.type === 'number' && !isNaN(Number(raw)) ? Number(raw) : raw;
+        }
+        db.sessions.push({
+          id: uid(), aid, sid: s.id, date, start: (timer.startedAt || Date.now()) + n,
+          durationSec: Math.round((timer.bySid[s.id] || 0) / 1000), values, notes: (timer.notes[s.id] || '').trim(),
+        });
+        n++;
+      }
+      timer = null; saveTimer(); syncWakeLock();
     }
-    const date = timer.day || dayKey();
-    db.sessions.push({
-      id: uid(), aid: timer.aid, sid: timer.sid, date,
-      start: timer.startedAt || Date.now(), durationSec: Math.round(elapsedMs() / 1000),
-      values, notes: (timer.notes || '').trim(),
-    });
-    setStatus(date, timer.sid, 'done', true);
-    const back = `#/s/${timer.aid}/${timer.sid}`;
-    timer = null; saveTimer(); syncWakeLock();
-    toast('Session saved ✓');
-    location.hash = back;
+    setStatus(date, aid, 'done', true);
+    toast(n ? `Saved ${plural(n, 'sub-activity', 'sub-activities')} · marked done ✓` : 'Today marked done ✓');
+    render();
   },
   async discardSession() {
-    if (!await confirmBox('Discard this session?', 'The timer and values you entered will be lost.', 'Discard')) return;
-    const back = `#/s/${timer.aid}/${timer.sid}`;
-    timer = null; saveTimer(); syncWakeLock();
-    location.hash = back;
+    if (!await confirmBox('Discard this session?', 'The time and values entered in this session will be lost.', 'Discard')) return;
+    timer = null; saveTimer(); syncWakeLock(); render();
   },
   async deleteSession({ id }) {
-    if (!await confirmBox('Delete this session?', 'It will be removed from the history. The day\'s done/skipped mark is kept.')) return;
+    if (!await confirmBox('Delete this entry?', 'It will be removed from the history. The day\'s done/skipped mark is kept.')) return;
     db.sessions = db.sessions.filter((x) => x.id !== id);
     save(); render();
   },
@@ -681,7 +771,7 @@ const actions = {
   selectDay({ date }) { ui.calSelected = date; render(); },
 
   exportData() {
-    const blob = new Blob([JSON.stringify({ app: 'practice-tracker', version: 1, exported: new Date().toISOString(), ...db }, null, 2)],
+    const blob = new Blob([JSON.stringify({ app: 'practice-tracker', version: 2, exported: new Date().toISOString(), ...db }, null, 2)],
       { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -693,18 +783,9 @@ const actions = {
   async eraseAll() {
     if (!await confirmBox('Erase all data?', 'Every activity, session and calendar mark on this device will be deleted. Export a backup first if unsure.', 'Erase everything')) return;
     db = { activities: [], sessions: [], status: {} }; timer = null;
-    save(); saveTimer(); location.hash = '#/'; render();
+    save(); saveTimer(); syncWakeLock(); location.hash = '#/'; render();
   },
 };
-
-function removeSubData(sid) {
-  db.sessions = db.sessions.filter((x) => x.sid !== sid);
-  for (const k of Object.keys(db.status)) {
-    delete db.status[k][sid];
-    if (!Object.keys(db.status[k]).length) delete db.status[k];
-  }
-  if (timer?.sid === sid) { timer = null; saveTimer(); }
-}
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
@@ -714,10 +795,16 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('input', (e) => {
-  const t = e.target;
-  if (!timer) return;
-  if (t.dataset.var) { timer.values[t.dataset.var] = t.value; saveTimer(); }
-  else if (t.dataset.field === 'notes') { timer.notes = t.value; saveTimer(); }
+  const { aid, sid, var: vid, field } = e.target.dataset;
+  if (!aid || !sid) return;
+  if (vid) setVar(aid, sid, vid, e.target.value);
+  else if (field === 'notes') {
+    if (timer && timer.aid !== aid) return;
+    if (!timer) createTimer(aid, sid);
+    timer.notes[sid] = e.target.value;
+    timer.touched[sid] = true;
+    saveTimer();
+  }
 });
 
 document.addEventListener('change', (e) => {
@@ -732,13 +819,16 @@ $('#importFile').addEventListener('change', async (e) => {
     const d = JSON.parse(await file.text());
     if (!Array.isArray(d.activities) || !Array.isArray(d.sessions) || typeof d.status !== 'object') throw new Error('bad');
     if (!await confirmBox('Replace current data?',
-      `The backup has ${d.activities.length} activities and ${d.sessions.length} sessions. It will replace everything on this device.`, 'Replace')) return;
-    db = { activities: d.activities, sessions: d.sessions, status: d.status || {} };
+      `The backup has ${plural(d.activities.length, 'activity', 'activities')} and ${plural(d.sessions.length, 'session', 'sessions')}. It will replace everything on this device.`, 'Replace')) return;
+    db = migrateDb({ activities: d.activities, sessions: d.sessions, status: d.status || {} });
+    timer = null; saveTimer(); syncWakeLock();
     save(); toast('Backup imported ✓'); location.hash = '#/'; render();
   } catch (err) {
     toast('That file is not a valid Practice Tracker backup.');
   }
 });
 
+// Drop a saved session whose activity no longer exists.
+if (timer && !getAct(timer.aid)) { timer = null; saveTimer(); }
 render();
 syncWakeLock();
