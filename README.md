@@ -5,7 +5,9 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
 
 ## Features
 
-- **Activities → sub-activities** (e.g. Weightlifting → Bench press, Work → Answering e-mails)
+- **Setup tab** for creating and editing activities → sub-activities (e.g. Weightlifting → Bench press,
+  Work → Answering e-mails) and their variables. The **Activities** tab is for practising only; if there's
+  nothing to show yet, it sends you to Setup.
 - **Variables per sub-activity** (number or text, optional unit) recorded with every session.
   New sessions are pre-filled with the last values, and number fields have −/+ buttons.
 - **Done / Skipped** toggle for each sub-activity per day (tap again to clear).

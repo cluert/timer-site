@@ -156,6 +156,7 @@ const ui = { calYear: null, calMonth: null, calFilter: 'all', calSelected: dayKe
 
 const views = {
   home() {
+    if (!db.activities.length) return redirect('#/setup', 'Create your first activity to get started.');
     const today = dayKey();
     const list = db.activities.map((a) => {
       const total = a.subs.length;
@@ -171,14 +172,14 @@ const views = {
     }).join('');
     return {
       title: 'Activities', tab: 'home',
-      body: `${list || empty('No activities yet', 'Create one, like “Weightlifting”, “Drawing practice” or “Work”.')}
-        <button class="btn primary block" data-action="addActivity">+ New activity</button>`,
+      body: list,
     };
   },
 
   a(aid) {
     const a = getAct(aid);
     if (!a) return redirect('#/');
+    if (!a.subs.length) return redirect(`#/setup/a/${aid}`, `Add a sub-activity to “${a.name}” first.`);
     const today = dayKey();
     const list = a.subs.map((s) => {
       const last = subSessions(s.id)[0];
@@ -195,13 +196,7 @@ const views = {
     }).join('');
     return {
       title: a.name, back: '#/', tab: 'home',
-      body: `<h2>Today · ${fmtDate(today)}</h2>
-        ${list || empty('No sub-activities yet', 'Add one, like “Bench press” or “Answering e-mails”.')}
-        <button class="btn primary block" data-action="addSub" data-aid="${a.id}">+ New sub-activity</button>
-        <div class="btn-row" style="margin-top:28px">
-          <button class="btn small" data-action="renameActivity" data-aid="${a.id}">Rename activity</button>
-          <button class="btn small danger" data-action="deleteActivity" data-aid="${a.id}">Delete activity</button>
-        </div>`,
+      body: `<h2>Today · ${fmtDate(today)}</h2>${list}`,
     };
   },
 
@@ -209,17 +204,7 @@ const views = {
     const a = getAct(aid), s = getSub(aid, sid);
     if (!s) return redirect(a ? `#/a/${aid}` : '#/');
     const today = dayKey();
-    const last = lastValues(sid);
     const active = timer && timer.sid === sid;
-
-    const vars = s.vars.map((v) => `<div class="var-row">
-        <div class="grow">
-          <div>${esc(varLabel(v))} <span class="tag">${v.type === 'number' ? 'number' : 'text'}</span></div>
-          <div class="muted small">Last: ${last[v.id] !== undefined && last[v.id] !== '' ? esc(last[v.id]) : '—'}</div>
-        </div>
-        <button class="x-btn" data-action="deleteVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}" aria-label="Delete variable">✕</button>
-      </div>`).join('');
-
     const sessions = subSessions(sid);
     const history = sessions.slice(0, 50).map((x) => `<div class="card">
         <div class="row">
@@ -241,19 +226,27 @@ const views = {
           ${active ? '▶ Resume session' : '▶ Start practice session'}
         </button>
 
-        <h2>Variables</h2>
-        <div class="card">
-          ${vars || '<p class="muted small">Variables are recorded with each session — e.g. “Reps”, “Weight”, or “Subject”.</p>'}
-          <button class="btn small block" data-action="addVar" data-aid="${aid}" data-sid="${sid}">+ Add variable</button>
+        <h2>History${sessions.length ? ` · ${sessions.length} session${sessions.length === 1 ? '' : 's'} · ${fmtDur(totalSec)}` : ''}</h2>
+        ${history || '<p class="muted small" style="margin:0 4px">No sessions recorded yet.</p>'}`,
+    };
+  },
+
+  /* ---------- Setup tab: all configuration lives here ---------- */
+  setup(kind, aid, sid) {
+    if (kind === 'a') return setupActivity(aid);
+    if (kind === 's') return setupSub(aid, sid);
+    const list = db.activities.map((a) => `<a class="card row" href="#/setup/a/${a.id}">
+        <div class="grow">
+          <div class="card-title">${esc(a.name)}</div>
+          <div class="muted small">${a.subs.length ? esc(a.subs.map((s) => s.name).join(', ')) : 'No sub-activities yet'}</div>
         </div>
-
-        <h2>History${sessions.length ? ` · ${sessions.length} session${sessions.length === 1 ? '' : 's'} ·${fmtDur(totalSec)}` : ''}</h2>
-        ${history || '<p class="muted small" style="margin:0 4px">No sessions recorded yet.</p>'}
-
-        <div class="btn-row" style="margin-top:28px">
-          <button class="btn small" data-action="renameSub" data-aid="${aid}" data-sid="${sid}">Rename</button>
-          <button class="btn small danger" data-action="deleteSub" data-aid="${aid}" data-sid="${sid}">Delete</button>
-        </div>`,
+        <span class="chev">›</span>
+      </a>`).join('');
+    return {
+      title: 'Setup', tab: 'setup',
+      body: `<p class="muted small" style="margin:0 4px 12px">Define your activities, their sub-activities, and the variables recorded with each session.</p>
+        ${list || empty('No activities yet', 'Create one, like “Weightlifting”, “Drawing practice” or “Work”.')}
+        <button class="btn primary block" data-action="addActivity">+ New activity</button>`,
     };
   },
 
@@ -287,7 +280,7 @@ const views = {
         </div>
         <div class="card">
           <h3>This session</h3>
-          ${inputs || `<p class="muted small">No variables yet. <a href="#/s/${aid}/${sid}" style="color:var(--accent)">Add some</a> to track reps, weights, subjects…</p>`}
+          ${inputs || `<p class="muted small">No variables yet. <a href="#/setup/s/${aid}/${sid}" style="color:var(--accent)">Add some in Setup</a> to track reps, weights, subjects…</p>`}
           <label>Notes<textarea data-field="notes" placeholder="Optional">${esc(timer.notes || '')}</textarea></label>
         </div>
         <button class="btn success block big" data-action="saveSession">✓ Save session &amp; mark done</button>
@@ -407,7 +400,53 @@ const views = {
   },
 };
 
-function redirect(hash) { location.replace(hash); return null; }
+function setupActivity(aid) {
+  const a = getAct(aid);
+  if (!a) return redirect('#/setup');
+  const list = a.subs.map((s) => `<a class="card row" href="#/setup/s/${a.id}/${s.id}">
+      <div class="grow">
+        <div class="card-title">${esc(s.name)}</div>
+        <div class="muted small">${s.vars.length ? esc(s.vars.map(varLabel).join(', ')) : 'No variables'}</div>
+      </div>
+      <span class="chev">›</span>
+    </a>`).join('');
+  return {
+    title: a.name, back: '#/setup', tab: 'setup',
+    body: `<h2>Sub-activities</h2>
+      ${list || empty('No sub-activities yet', 'Add one, like “Bench press” or “Answering e-mails”.')}
+      <button class="btn primary block" data-action="addSub" data-aid="${a.id}">+ New sub-activity</button>
+      <div class="btn-row" style="margin-top:28px">
+        <button class="btn small" data-action="renameActivity" data-aid="${a.id}">Rename activity</button>
+        <button class="btn small danger" data-action="deleteActivity" data-aid="${a.id}">Delete activity</button>
+      </div>`,
+  };
+}
+
+function setupSub(aid, sid) {
+  const s = getSub(aid, sid);
+  if (!s) return redirect(getAct(aid) ? `#/setup/a/${aid}` : '#/setup');
+  const vars = s.vars.map((v) => `<div class="var-row">
+      <button class="grow var-edit" data-action="editVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}">
+        ${esc(varLabel(v))} <span class="tag">${v.type === 'number' ? 'number' : 'text'}</span>
+      </button>
+      <button class="x-btn" data-action="deleteVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}" aria-label="Delete variable">✕</button>
+    </div>`).join('');
+  return {
+    title: s.name, back: `#/setup/a/${aid}`, tab: 'setup',
+    body: `<h2>Variables</h2>
+      <div class="card">
+        ${vars || '<p class="muted small">Optional. Variables are filled in with each session — e.g. “Reps”, “Weight”, or “Subject”.</p>'}
+        <button class="btn small block" data-action="addVar" data-aid="${aid}" data-sid="${sid}">+ Add variable</button>
+      </div>
+      <a class="btn block" href="#/s/${aid}/${sid}">Go to ${esc(s.name)} ›</a>
+      <div class="btn-row" style="margin-top:28px">
+        <button class="btn small" data-action="renameSub" data-aid="${aid}" data-sid="${sid}">Rename</button>
+        <button class="btn small danger" data-action="deleteSub" data-aid="${aid}" data-sid="${sid}">Delete</button>
+      </div>`,
+  };
+}
+
+function redirect(hash, msg) { if (msg) toast(msg); location.replace(hash); return null; }
 
 /* ---------- Router ---------- */
 let lastHash = null;
@@ -467,7 +506,7 @@ const actions = {
     if (!v) return;
     const a = { id: uid(), name: v.name, subs: [] };
     db.activities.push(a); save();
-    location.hash = `#/a/${a.id}`;
+    location.hash = `#/setup/a/${a.id}`;
   },
   async renameActivity({ aid }) {
     const a = getAct(aid);
@@ -480,14 +519,14 @@ const actions = {
     if (!await confirmBox(`Delete “${a.name}”?`, 'This removes all of its sub-activities, sessions and calendar marks. It cannot be undone.')) return;
     for (const s of a.subs) removeSubData(s.id);
     db.activities = db.activities.filter((x) => x.id !== aid);
-    save(); location.hash = '#/';
+    save(); location.hash = '#/setup';
   },
   async addSub({ aid }) {
     const v = await openModal({ title: 'New sub-activity', fields: nameField('Name', '', 'e.g. Bench press'), ok: 'Create' });
     if (!v) return;
     const s = { id: uid(), name: v.name, vars: [] };
     getAct(aid).subs.push(s); save();
-    location.hash = `#/s/${aid}/${s.id}`;
+    location.hash = `#/setup/s/${aid}/${s.id}`;
   },
   async renameSub({ aid, sid }) {
     const s = getSub(aid, sid);
@@ -500,7 +539,7 @@ const actions = {
     if (!await confirmBox(`Delete “${s.name}”?`, 'This removes its sessions and calendar marks. It cannot be undone.')) return;
     removeSubData(sid);
     a.subs = a.subs.filter((x) => x.id !== sid);
-    save(); location.hash = `#/a/${aid}`;
+    save(); location.hash = `#/setup/a/${aid}`;
   },
   async addVar({ aid, sid }) {
     const v = await openModal({
@@ -517,6 +556,19 @@ const actions = {
     });
     if (!v) return;
     getSub(aid, sid).vars.push({ id: uid(), name: v.name, type: v.type === 'text' ? 'text' : 'number', unit: v.unit });
+    save(); render();
+  },
+  async editVar({ aid, sid, vid }) {
+    const v = getSub(aid, sid).vars.find((x) => x.id === vid);
+    const r = await openModal({
+      title: 'Edit variable',
+      fields: [
+        { name: 'name', label: 'Name', value: v.name, required: true },
+        { name: 'unit', label: 'Unit (optional)', value: v.unit || '', placeholder: 'e.g. kg, lb, pages' },
+      ],
+    });
+    if (!r) return;
+    v.name = r.name; v.unit = r.unit;
     save(); render();
   },
   async deleteVar({ aid, sid, vid }) {
