@@ -6,8 +6,9 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
 ## Features
 
 - **Setup tab** for creating and editing activities → sub-activities (e.g. Weightlifting → Bench press,
-  Work → Answering e-mails) and their variables. The **Activities** tab is for practising only; if there's
-  nothing to show yet, it sends you to Setup.
+  Work → Answering e-mails) and their variables. The **Activities** tab is for practising only; with no
+  activities yet, it sends you to Setup. Sub-activities are optional: an activity without them opens
+  straight into a practice session recorded against the activity itself.
 - **Variables** (number or text, optional unit) recorded with every session. Define them on a single
   sub-activity, or as **shared variables** on an activity so every sub-activity under it gets them —
   values are still recorded separately for each sub-activity.

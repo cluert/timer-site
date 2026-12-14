@@ -125,7 +125,7 @@ function createTimer(aid, sid) {
   timer = {
     aid, sid, day: dayKey(), running: false, runStart: null, startedAt: null,
     phaseIdx: ui.phaseIdx[aid] || 0, phaseMs: 0,
-    bySid: {}, values: { [sid]: lastValues(sid) }, notes: {}, touched: {},
+    bySid: {}, values: { [sid]: lastValues(aid, sid) }, notes: {}, touched: {},
   };
 }
 
@@ -196,7 +196,7 @@ function playAlarm(key) {
 function switchSub(sid) {
   settle();
   timer.sid = sid;
-  timer.values[sid] ||= lastValues(sid);
+  timer.values[sid] ||= lastValues(timer.aid, sid);
   if (timer.running) timer.touched[sid] = true;
   saveTimer();
 }
@@ -215,9 +215,12 @@ function setStatus(date, aid, val, force = false) {
   if (!Object.keys(day).length) delete db.status[date];
   save();
 }
-const subSessions = (sid) => db.sessions.filter((s) => s.sid === sid).sort((a, b) => b.start - a.start);
-function lastValues(sid) {
-  const last = subSessions(sid)[0];
+// sid '' means "the activity itself" — practice recorded when it has no sub-activities.
+const subSessions = (aid, sid) => db.sessions
+  .filter((s) => s.aid === aid && (s.sid || '') === sid)
+  .sort((a, b) => b.start - a.start);
+function lastValues(aid, sid) {
+  const last = subSessions(aid, sid)[0];
   return last ? { ...last.values } : {};
 }
 const varLabel = (v) => v.unit ? `${v.name} (${v.unit})` : v.name;
@@ -350,15 +353,15 @@ const views = {
     return { title: 'Activities', tab: 'home', body: list };
   },
 
-  /* Combined practice screen: timer → current sub-activity → today → sub-activity list */
+  /* Combined practice screen: timer → current sub-activity → today → sub-activity list.
+     With no sub-activities, the session is recorded against the activity itself (sid ''). */
   a(aid, sidArg) {
     const a = getAct(aid);
     if (!a) return redirect('#/');
-    if (!a.subs.length) return redirect(`#/setup/a/${aid}`, `Add a sub-activity to “${a.name}” first.`);
     const mine = !!timer && timer.aid === aid;
     const other = timer && !mine ? getAct(timer.aid) : null;
     const has = (id) => a.subs.some((s) => s.id === id);
-    const sid = [sidArg, mine ? timer.sid : null, ui.lastSub[aid]].find(has) || a.subs[0].id;
+    const sid = [sidArg, mine ? timer.sid : null, ui.lastSub[aid]].find(has) || (a.subs[0]?.id ?? '');
     ui.lastSub[aid] = sid;
     if (mine && timer.sid !== sid) switchSub(sid);
 
@@ -370,7 +373,7 @@ const views = {
     const pEl = mine ? phaseElapsedMs() : 0;
     const started = mine && (total > 0 || pEl > 0);
     const vars = subVars(aid, sid);
-    const vals = (mine && timer.values[sid]) || lastValues(sid);
+    const vals = (mine && timer.values[sid]) || lastValues(aid, sid);
 
     const timerCard = other
       ? `<div class="card">
@@ -407,7 +410,7 @@ const views = {
           </div>
         </div>`;
 
-    const recent = subSessions(sid).slice(0, 3).map((x) => `<div class="recent-item">
+    const recent = subSessions(aid, sid).slice(0, 3).map((x) => `<div class="recent-item">
         <div class="row">
           <div class="grow small"><strong>${fmtDate(x.date)}</strong> <span class="muted">· ${fmtDur(x.durationSec)}</span></div>
           <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete session">✕</button>
@@ -418,11 +421,11 @@ const views = {
 
     const current = `<div class="card">
         <div class="row" style="margin-bottom:12px">
-          <h3 class="grow" style="margin:0">${esc(s.name)}</h3>
-          ${mine && timer.touched[sid] ? `<span class="pill done" data-subtimer="${sid}">${fmtClock(subElapsedMs(sid))}</span>` : ''}
+          <h3 class="grow" style="margin:0">${s ? esc(s.name) : 'This session'}</h3>
+          ${mine && timer.touched[sid] && s ? `<span class="pill done" data-subtimer="${sid}">${fmtClock(subElapsedMs(sid))}</span>` : ''}
         </div>
         ${vars.map((v) => varInput(v, aid, sid, vals[v.id], !!other)).join('')
-          || `<p class="muted small">No variables. <a href="#/setup/s/${aid}/${sid}" style="color:var(--accent)">Add some in Setup</a>.</p>`}
+          || `<p class="muted small">No variables. <a href="${s ? `#/setup/s/${aid}/${sid}` : `#/setup/a/${aid}`}" style="color:var(--accent)">Add some in Setup</a>.</p>`}
         ${other ? '' : `<label>Notes<textarea data-field="notes" data-aid="${aid}" data-sid="${sid}" placeholder="Optional">${esc(mine ? timer.notes[sid] || '' : '')}</textarea></label>`}
         ${recent ? `<div class="recent"><div class="muted small">Recent</div>${recent}</div>` : ''}
       </div>`;
@@ -431,7 +434,7 @@ const views = {
       ${mine ? '<button class="btn ghost block" data-action="discardSession">Discard session</button>' : ''}`;
 
     const list = a.subs.map((x) => {
-      const last = subSessions(x.id)[0];
+      const last = subSessions(aid, x.id)[0];
       return `<button class="sub-item ${x.id === sid ? 'current' : ''}" data-action="selectSub" data-aid="${aid}" data-sid="${x.id}">
         <span class="grow">
           <span class="sub-name">${esc(x.name)}</span>
@@ -449,7 +452,10 @@ const views = {
           ${statusToggle(today, aid)}
         </div>
         <h2>Sub-activities</h2>
-        <div class="card sub-list">${list}</div>`,
+        ${list ? `<div class="card sub-list">${list}</div>`
+          : `<div class="card"><p class="muted small" style="margin:0">No sub-activities yet. You can split ${esc(a.name)} into
+              sub-activities (like “Bench press” or “Answering e-mails”) in the
+              <a href="#/setup/a/${aid}" style="color:var(--accent)">Setup tab</a>.</p></div>`}`,
     };
   },
 
@@ -527,11 +533,12 @@ const views = {
     const sel = ui.calSelected;
     const details = db.activities.filter((a) => f === 'all' || a.id === f).map((a) => {
       const rows = db.sessions.filter((x) => x.aid === a.id && x.date === sel).map((x) => {
-        const s = getSub(a.id, x.sid);
-        return s ? `<div class="day-sub">
-            <div class="row"><div class="grow">${esc(s.name)}</div><span class="muted small">${fmtDur(x.durationSec)}</span></div>
-            ${valueChips(subVars(a.id, s.id), x.values)}
-          </div>` : '';
+        const s = x.sid ? getSub(a.id, x.sid) : null;
+        if (x.sid && !s) return '';
+        return `<div class="day-sub">
+            <div class="row"><div class="grow">${s ? esc(s.name) : 'Session'}</div><span class="muted small">${fmtDur(x.durationSec)}</span></div>
+            ${valueChips(subVars(a.id, x.sid || ''), x.values)}
+          </div>`;
       }).join('');
       return `<div class="card"><h3>${esc(a.name)}</h3>${statusToggle(sel, a.id)}${rows}</div>`;
     }).join('');
@@ -746,7 +753,7 @@ const nameField = (label, value, placeholder) => [{ name: 'name', label, value, 
 function setVar(aid, sid, vid, value) {
   if (timer && timer.aid !== aid) return;
   if (!timer) createTimer(aid, sid);
-  (timer.values[sid] ||= lastValues(sid))[vid] = value;
+  (timer.values[sid] ||= lastValues(aid, sid))[vid] = value;
   timer.touched[sid] = true;
   saveTimer();
 }
@@ -798,8 +805,7 @@ const actions = {
     if (timer?.aid === aid) {
       if (timer.sid === sid && timer.running) timer.runStart = Date.now();
       for (const k of ['bySid', 'values', 'notes', 'touched']) delete timer[k][sid];
-      if (timer.sid === sid) timer.sid = a.subs[0]?.id;
-      if (!timer.sid) timer = null;
+      if (timer.sid === sid) { timer.sid = a.subs[0]?.id ?? ''; timer.values[timer.sid] ||= lastValues(aid, timer.sid); }
       saveTimer(); syncWakeLock();
     }
     save(); location.hash = `#/setup/a/${aid}`;
@@ -913,23 +919,24 @@ const actions = {
     if (timer?.aid === aid) {
       settle();
       date = timer.day || date;
-      for (const s of getAct(aid).subs) {
-        if (!timer.touched[s.id]) continue;
+      // '' = practice recorded against the activity itself (no sub-activity).
+      for (const sid of ['', ...getAct(aid).subs.map((s) => s.id)]) {
+        if (!timer.touched[sid]) continue;
         const values = {};
-        for (const v of subVars(aid, s.id)) {
-          const raw = String(timer.values[s.id]?.[v.id] ?? '').trim();
+        for (const v of subVars(aid, sid)) {
+          const raw = String(timer.values[sid]?.[v.id] ?? '').trim();
           if (raw !== '') values[v.id] = v.type === 'number' && !isNaN(Number(raw)) ? Number(raw) : raw;
         }
         db.sessions.push({
-          id: uid(), aid, sid: s.id, date, start: (timer.startedAt || Date.now()) + n,
-          durationSec: Math.round((timer.bySid[s.id] || 0) / 1000), values, notes: (timer.notes[s.id] || '').trim(),
+          id: uid(), aid, sid, date, start: (timer.startedAt || Date.now()) + n,
+          durationSec: Math.round((timer.bySid[sid] || 0) / 1000), values, notes: (timer.notes[sid] || '').trim(),
         });
         n++;
       }
       timer = null; saveTimer(); syncWakeLock();
     }
     setStatus(date, aid, 'done', true);
-    toast(n ? `Saved ${plural(n, 'sub-activity', 'sub-activities')} · marked done ✓` : 'Today marked done ✓');
+    toast(n ? `Session saved · marked done ✓` : 'Today marked done ✓');
     render();
   },
   async discardSession() {
@@ -974,7 +981,7 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('input', (e) => {
   const { aid, sid, var: vid, field } = e.target.dataset;
-  if (!aid || !sid) return;
+  if (!aid || sid === undefined) return;
   if (vid) setVar(aid, sid, vid, e.target.value);
   else if (field === 'notes') {
     if (timer && timer.aid !== aid) return;
