@@ -8,7 +8,9 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
 - **Setup tab** for creating and editing activities → sub-activities (e.g. Weightlifting → Bench press,
   Work → Answering e-mails) and their variables. The **Activities** tab is for practising only; if there's
   nothing to show yet, it sends you to Setup.
-- **Variables per sub-activity** (number or text, optional unit) recorded with every session.
+- **Variables** (number or text, optional unit) recorded with every session. Define them on a single
+  sub-activity, or as **shared variables** on an activity so every sub-activity under it gets them —
+  values are still recorded separately for each sub-activity.
   New sessions are pre-filled with the last values, and number fields have −/+ buttons.
 - **Done / Skipped** toggle for each sub-activity per day (tap again to clear).
   Saving a session marks the day done automatically.

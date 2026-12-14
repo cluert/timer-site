@@ -6,7 +6,10 @@
 
    Data shape (STORE_KEY):
    {
-     activities: [{ id, name, subs: [{ id, name, vars: [{ id, name, type: 'number'|'text', unit }] }] }],
+     activities: [{ id, name, vars: [Var], subs: [{ id, name, vars: [Var] }] }],
+                 Var = { id, name, type: 'number'|'text', unit }
+                 Activity-level vars are shared by every sub-activity, but their values
+                 are still recorded per sub-activity session (keyed by var id).
      sessions:   [{ id, aid, sid, date: 'YYYY-MM-DD', start, durationSec, values: { varId: value }, notes }],
      status:     { 'YYYY-MM-DD': { subId: 'done' | 'skipped' } }
    }
@@ -88,6 +91,10 @@ function lastValues(sid) {
   return last ? { ...last.values } : {};
 }
 const varLabel = (v) => v.unit ? `${v.name} (${v.unit})` : v.name;
+// Everything a sub-activity records: its activity's shared variables first, then its own.
+const subVars = (aid, sid) => [...(getAct(aid)?.vars || []), ...(getSub(aid, sid)?.vars || [])];
+// A variable belongs to a sub-activity when sid is given, otherwise to the activity.
+const varOwner = (aid, sid) => (sid ? getSub(aid, sid) : getAct(aid));
 
 /* ---------- UI bits ---------- */
 function empty(title, text) {
@@ -99,8 +106,8 @@ function statusToggle(date, sid) {
     data-date="${date}" data-sid="${sid}" data-val="${val}" aria-pressed="${s === val}">${label}</button>`;
   return `<div class="seg">${b('done', '✓ Done')}${b('skipped', '✕ Skipped')}</div>`;
 }
-function valueChips(sub, values) {
-  const chips = sub.vars
+function valueChips(vars, values) {
+  const chips = vars
     .filter((v) => values?.[v.id] !== undefined && values[v.id] !== '')
     .map((v) => `<span class="chip"><b>${esc(v.name)}:</b> ${esc(values[v.id])}${v.unit ? ' ' + esc(v.unit) : ''}</span>`);
   return chips.length ? `<div class="chips">${chips.join('')}</div>` : '';
@@ -211,7 +218,7 @@ const views = {
           <div class="grow"><strong>${fmtDate(x.date)}</strong> <span class="muted">· ${fmtDur(x.durationSec)}</span></div>
           <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete session">✕</button>
         </div>
-        ${valueChips(s, x.values)}
+        ${valueChips(subVars(aid, sid), x.values)}
         ${x.notes ? `<div class="notes">${esc(x.notes)}</div>` : ''}
       </div>`).join('');
     const totalSec = sessions.reduce((t, x) => t + (x.durationSec || 0), 0);
@@ -256,7 +263,7 @@ const views = {
     if (!timer || timer.sid !== sid) return redirect(`#/s/${aid}/${sid}`);
     const running = timer.running;
 
-    const inputs = s.vars.map((v) => {
+    const inputs = subVars(aid, sid).map((v) => {
       const val = esc(timer.values[v.id] ?? '');
       if (v.type === 'number') {
         return `<label>${esc(varLabel(v))}
@@ -344,7 +351,7 @@ const views = {
           return `<div class="day-sub">
             <div class="row"><div class="grow">${esc(s.name)}</div>
               ${ses.length ? `<span class="muted small">${ses.length}× · ${fmtDur(ses.reduce((t, x) => t + x.durationSec, 0))}</span>` : ''}</div>
-            ${ses.map((x) => valueChips(s, x.values)).join('')}
+            ${ses.map((x) => valueChips(subVars(a.id, s.id), x.values)).join('')}
             ${statusToggle(sel, s.id)}
           </div>`;
         }).join('')}
@@ -400,21 +407,43 @@ const views = {
   },
 };
 
+// Editable variable rows. sid = '' means the variables belong to the activity.
+function varRows(vars, aid, sid = '') {
+  return vars.map((v) => `<div class="var-row">
+      <button class="grow var-edit" data-action="editVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}">
+        ${esc(varLabel(v))} <span class="tag">${v.type === 'number' ? 'number' : 'text'}</span>
+      </button>
+      <button class="x-btn" data-action="deleteVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}" aria-label="Delete variable">✕</button>
+    </div>`).join('');
+}
+
 function setupActivity(aid) {
   const a = getAct(aid);
   if (!a) return redirect('#/setup');
-  const list = a.subs.map((s) => `<a class="card row" href="#/setup/s/${a.id}/${s.id}">
+  const list = a.subs.map((s) => {
+    const vars = subVars(aid, s.id);
+    return `<a class="card row" href="#/setup/s/${a.id}/${s.id}">
       <div class="grow">
         <div class="card-title">${esc(s.name)}</div>
-        <div class="muted small">${s.vars.length ? esc(s.vars.map(varLabel).join(', ')) : 'No variables'}</div>
+        <div class="muted small">${vars.length ? esc(vars.map(varLabel).join(', ')) : 'No variables'}</div>
       </div>
       <span class="chev">›</span>
-    </a>`).join('');
+    </a>`;
+  }).join('');
   return {
     title: a.name, back: '#/setup', tab: 'setup',
     body: `<h2>Sub-activities</h2>
       ${list || empty('No sub-activities yet', 'Add one, like “Bench press” or “Answering e-mails”.')}
       <button class="btn primary block" data-action="addSub" data-aid="${a.id}">+ New sub-activity</button>
+
+      <h2>Shared variables</h2>
+      <div class="card">
+        ${varRows(a.vars || [], aid) || ''}
+        <p class="muted small" style="margin:${(a.vars || []).length ? '10px' : '0'} 0 0">Every sub-activity of “${esc(a.name)}” records these,
+          each with its own values — e.g. “Sets” for all lifts, or “Location” for all drawing.</p>
+        <button class="btn small block" data-action="addVar" data-aid="${aid}" data-sid="">+ Add shared variable</button>
+      </div>
+
       <div class="btn-row" style="margin-top:28px">
         <button class="btn small" data-action="renameActivity" data-aid="${a.id}">Rename activity</button>
         <button class="btn small danger" data-action="deleteActivity" data-aid="${a.id}">Delete activity</button>
@@ -425,17 +454,20 @@ function setupActivity(aid) {
 function setupSub(aid, sid) {
   const s = getSub(aid, sid);
   if (!s) return redirect(getAct(aid) ? `#/setup/a/${aid}` : '#/setup');
-  const vars = s.vars.map((v) => `<div class="var-row">
-      <button class="grow var-edit" data-action="editVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}">
-        ${esc(varLabel(v))} <span class="tag">${v.type === 'number' ? 'number' : 'text'}</span>
-      </button>
-      <button class="x-btn" data-action="deleteVar" data-aid="${aid}" data-sid="${sid}" data-vid="${v.id}" aria-label="Delete variable">✕</button>
+  const a = getAct(aid), shared = a.vars || [];
+  const sharedRows = shared.map((v) => `<div class="var-row">
+      <div class="grow muted">${esc(varLabel(v))} <span class="tag">shared</span></div>
     </div>`).join('');
   return {
     title: s.name, back: `#/setup/a/${aid}`, tab: 'setup',
-    body: `<h2>Variables</h2>
+    body: `${shared.length ? `<h2>Shared from ${esc(a.name)}</h2>
       <div class="card">
-        ${vars || '<p class="muted small">Optional. Variables are filled in with each session — e.g. “Reps”, “Weight”, or “Subject”.</p>'}
+        ${sharedRows}
+        <a class="btn small block" href="#/setup/a/${aid}">Edit shared variables ›</a>
+      </div>` : ''}
+      <h2>${shared.length ? `Only for ${esc(s.name)}` : 'Variables'}</h2>
+      <div class="card">
+        ${varRows(s.vars, aid, sid) || '<p class="muted small">Optional. Variables are filled in with each session — e.g. “Reps”, “Weight”, or “Subject”.</p>'}
         <button class="btn small block" data-action="addVar" data-aid="${aid}" data-sid="${sid}">+ Add variable</button>
       </div>
       <a class="btn block" href="#/s/${aid}/${sid}">Go to ${esc(s.name)} ›</a>
@@ -504,7 +536,7 @@ const actions = {
   async addActivity() {
     const v = await openModal({ title: 'New activity', fields: nameField('Name', '', 'e.g. Weightlifting'), ok: 'Create' });
     if (!v) return;
-    const a = { id: uid(), name: v.name, subs: [] };
+    const a = { id: uid(), name: v.name, vars: [], subs: [] };
     db.activities.push(a); save();
     location.hash = `#/setup/a/${a.id}`;
   },
@@ -543,8 +575,9 @@ const actions = {
   },
   async addVar({ aid, sid }) {
     const v = await openModal({
-      title: 'New variable',
-      message: 'Recorded with each practice session.',
+      title: sid ? 'New variable' : 'New shared variable',
+      message: sid ? 'Recorded with each practice session.'
+        : `Recorded separately for every sub-activity of “${getAct(aid).name}”.`,
       fields: [
         { name: 'name', label: 'Name', placeholder: 'e.g. Reps, Weight, Subject', required: true },
         { name: 'type', label: 'Type', type: 'select', value: 'number', options: [
@@ -555,11 +588,12 @@ const actions = {
       ok: 'Add',
     });
     if (!v) return;
-    getSub(aid, sid).vars.push({ id: uid(), name: v.name, type: v.type === 'text' ? 'text' : 'number', unit: v.unit });
+    const owner = varOwner(aid, sid);
+    (owner.vars ||= []).push({ id: uid(), name: v.name, type: v.type === 'text' ? 'text' : 'number', unit: v.unit });
     save(); render();
   },
   async editVar({ aid, sid, vid }) {
-    const v = getSub(aid, sid).vars.find((x) => x.id === vid);
+    const v = varOwner(aid, sid).vars.find((x) => x.id === vid);
     const r = await openModal({
       title: 'Edit variable',
       fields: [
@@ -572,9 +606,11 @@ const actions = {
     save(); render();
   },
   async deleteVar({ aid, sid, vid }) {
-    const s = getSub(aid, sid), v = s.vars.find((x) => x.id === vid);
-    if (!await confirmBox(`Delete variable “${v.name}”?`, 'Values already saved in past sessions will no longer be shown.')) return;
-    s.vars = s.vars.filter((x) => x.id !== vid);
+    const owner = varOwner(aid, sid), v = owner.vars.find((x) => x.id === vid);
+    if (!await confirmBox(`Delete variable “${v.name}”?`, sid
+      ? 'Values already saved in past sessions will no longer be shown.'
+      : 'It will be removed from every sub-activity, and values already saved in past sessions will no longer be shown.')) return;
+    owner.vars = owner.vars.filter((x) => x.id !== vid);
     save(); render();
   },
   setStatus({ date, sid, val }) { setStatus(date, sid, val); render(); },
@@ -609,9 +645,8 @@ const actions = {
     timer.values[vid] = input.value; saveTimer();
   },
   saveSession() {
-    const s = getSub(timer.aid, timer.sid);
     const values = {};
-    for (const v of s.vars) {
+    for (const v of subVars(timer.aid, timer.sid)) {
       const raw = String(timer.values[v.id] ?? '').trim();
       if (raw !== '') values[v.id] = v.type === 'number' && !isNaN(Number(raw)) ? Number(raw) : raw;
     }
