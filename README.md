@@ -14,9 +14,12 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
   values are still recorded separately for each sub-activity.
   New sessions are pre-filled with the last values, and number fields have −/+ buttons.
 - **One practice screen per activity**: the session timer at the top, the selected sub-activity's
-  variables, notes and recent entries below it, and the list of sub-activities at the bottom. Tap a
+  variables and notes below it, and the list of sub-activities at the bottom. Tap a
   sub-activity to switch to it; while the timer runs, time is credited to whichever one is selected.
   **Finish** saves an entry for each sub-activity you practised and marks the activity done for today.
+  Each sub-activity has at most one entry per day: finishing again adds the time to it, and once a
+  day's entry exists its values show in the fields and editing them updates the entry directly.
+  Entries can be deleted from the calendar's day details.
 - **Timer phases** (optional, per activity, set up in Setup): each phase has a name, duration, colour
   and alarm sound (chime, beep, bell, buzzer, vibrate only or silent). The timer counts down the current
   phase and shows all phases as coloured buttons; when a phase ends the alarm plays, the timer stops and

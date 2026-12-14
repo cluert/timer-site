@@ -173,9 +173,6 @@ textarea { min-height: 80px; resize: vertical; }
 .sub-item.current { background: var(--surface-2); border-left-color: var(--accent); }
 .sub-item .grow { display: flex; flex-direction: column; gap: 2px; }
 .sub-name { font-weight: 600; overflow-wrap: anywhere; }
-.recent { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--border); }
-.recent-item { padding: 8px 0; }
-.recent-item + .recent-item { border-top: 1px dashed var(--border); }
 input:disabled, .btn:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ---------- Timer phases ---------- */

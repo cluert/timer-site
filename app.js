@@ -74,6 +74,18 @@ function migrateDb(d) {
     }
     d.status[k] = out;
   }
+  // One record per activity/sub-activity per day: merge older duplicates
+  // (times add up; the latest values and notes win).
+  const byKey = new Map();
+  for (const x of [...d.sessions].sort((a, b) => a.start - b.start)) {
+    x.sid ||= '';
+    const k = `${x.date}|${x.aid}|${x.sid}`, keep = byKey.get(k);
+    if (!keep) { byKey.set(k, x); continue; }
+    keep.durationSec = (keep.durationSec || 0) + (x.durationSec || 0);
+    keep.values = { ...keep.values, ...x.values };
+    if (x.notes) keep.notes = x.notes;
+  }
+  d.sessions = [...byKey.values()];
   return d;
 }
 function loadDb() {
@@ -125,8 +137,16 @@ function createTimer(aid, sid) {
   timer = {
     aid, sid, day: dayKey(), running: false, runStart: null, startedAt: null,
     phaseIdx: ui.phaseIdx[aid] || 0, phaseMs: 0,
-    bySid: {}, values: { [sid]: lastValues(aid, sid) }, notes: {}, touched: {},
+    bySid: {}, values: {}, notes: {}, touched: {},
   };
+  loadSub(sid);
+}
+// Fill a sub-activity's fields: today's record if it has one, else the last values.
+function loadSub(sid) {
+  if (timer.values[sid]) return;
+  const rec = dayRecord(timer.aid, sid, timer.day);
+  timer.values[sid] = rec ? { ...rec.values } : lastValues(timer.aid, sid);
+  if (rec?.notes) timer.notes[sid] = rec.notes;
 }
 
 /* ---------- Timer phases ---------- */
@@ -196,7 +216,7 @@ function playAlarm(key) {
 function switchSub(sid) {
   settle();
   timer.sid = sid;
-  timer.values[sid] ||= lastValues(timer.aid, sid);
+  loadSub(sid);
   if (timer.running) timer.touched[sid] = true;
   saveTimer();
 }
@@ -222,6 +242,14 @@ const subSessions = (aid, sid) => db.sessions
 function lastValues(aid, sid) {
   const last = subSessions(aid, sid)[0];
   return last ? { ...last.values } : {};
+}
+// The single record a sub-activity (or the activity itself, sid '') has for a day.
+const dayRecord = (aid, sid, date) => db.sessions.find((x) => x.aid === aid && (x.sid || '') === sid && x.date === date);
+const recordDay = (aid) => (timer?.aid === aid && timer.day) || dayKey();
+function parseVal(v, raw) {
+  raw = String(raw ?? '').trim();
+  if (raw === '') return undefined;
+  return v.type === 'number' && !isNaN(Number(raw)) ? Number(raw) : raw;
 }
 const varLabel = (v) => v.unit ? `${v.name} (${v.unit})` : v.name;
 // Everything a sub-activity records: its activity's shared variables first, then its own.
@@ -373,7 +401,9 @@ const views = {
     const pEl = mine ? phaseElapsedMs() : 0;
     const started = mine && (total > 0 || pEl > 0);
     const vars = subVars(aid, sid);
-    const vals = (mine && timer.values[sid]) || lastValues(aid, sid);
+    const rec = dayRecord(aid, sid, mine ? timer.day : today);
+    const vals = (mine && timer.values[sid]) || (rec ? rec.values : lastValues(aid, sid));
+    const notes = (mine ? timer.notes[sid] : null) ?? rec?.notes ?? '';
 
     const timerCard = other
       ? `<div class="card">
@@ -410,24 +440,15 @@ const views = {
           </div>
         </div>`;
 
-    const recent = subSessions(aid, sid).slice(0, 3).map((x) => `<div class="recent-item">
-        <div class="row">
-          <div class="grow small"><strong>${fmtDate(x.date)}</strong> <span class="muted">· ${fmtDur(x.durationSec)}</span></div>
-          <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete session">✕</button>
-        </div>
-        ${valueChips(vars, x.values)}
-        ${x.notes ? `<div class="notes">${esc(x.notes)}</div>` : ''}
-      </div>`).join('');
-
     const current = `<div class="card">
         <div class="row" style="margin-bottom:12px">
           <h3 class="grow" style="margin:0">${s ? esc(s.name) : 'This session'}</h3>
           ${mine && timer.touched[sid] && s ? `<span class="pill done" data-subtimer="${sid}">${fmtClock(subElapsedMs(sid))}</span>` : ''}
         </div>
+        ${rec ? '<p class="muted small" style="margin:-6px 0 12px">Recorded today · changes update the record</p>' : ''}
         ${vars.map((v) => varInput(v, aid, sid, vals[v.id], !!other)).join('')
           || `<p class="muted small">No variables. <a href="${s ? `#/setup/s/${aid}/${sid}` : `#/setup/a/${aid}`}" style="color:var(--accent)">Add some in Setup</a>.</p>`}
-        ${other ? '' : `<label>Notes<textarea data-field="notes" data-aid="${aid}" data-sid="${sid}" placeholder="Optional">${esc(mine ? timer.notes[sid] || '' : '')}</textarea></label>`}
-        ${recent ? `<div class="recent"><div class="muted small">Recent</div>${recent}</div>` : ''}
+        ${other ? '' : `<label>Notes<textarea data-field="notes" data-aid="${aid}" data-sid="${sid}" placeholder="Optional">${esc(notes)}</textarea></label>`}
       </div>`;
 
     const actionsHtml = other ? '' : `<button class="btn success block big" data-action="finishSession" data-aid="${aid}">✓ Finish &amp; mark today done</button>
@@ -536,7 +557,8 @@ const views = {
         const s = x.sid ? getSub(a.id, x.sid) : null;
         if (x.sid && !s) return '';
         return `<div class="day-sub">
-            <div class="row"><div class="grow">${s ? esc(s.name) : 'Session'}</div><span class="muted small">${fmtDur(x.durationSec)}</span></div>
+            <div class="row"><div class="grow">${s ? esc(s.name) : 'Session'}</div><span class="muted small">${fmtDur(x.durationSec)}</span>
+              <button class="x-btn" data-action="deleteSession" data-id="${x.id}" aria-label="Delete entry">✕</button></div>
             ${valueChips(subVars(a.id, x.sid || ''), x.values)}
           </div>`;
       }).join('');
@@ -750,11 +772,30 @@ document.addEventListener('visibilitychange', () => { syncWakeLock(); if (docume
 const nameField = (label, value, placeholder) => [{ name: 'name', label, value, placeholder, required: true }];
 
 // Record a value for a sub-activity in the current session, starting one if needed.
+// If the sub-activity already has a record for the session's day, the edit goes
+// straight into it; otherwise it starts (or joins) the current session.
 function setVar(aid, sid, vid, value) {
   if (timer && timer.aid !== aid) return;
+  const rec = dayRecord(aid, sid, recordDay(aid));
+  if (rec) {
+    const v = subVars(aid, sid).find((x) => x.id === vid), val = v ? parseVal(v, value) : undefined;
+    if (val === undefined) delete rec.values[vid]; else rec.values[vid] = val;
+    save();
+    if (!timer) return;
+  }
   if (!timer) createTimer(aid, sid);
-  (timer.values[sid] ||= lastValues(aid, sid))[vid] = value;
-  timer.touched[sid] = true;
+  loadSub(sid);
+  timer.values[sid][vid] = value;
+  if (!rec) timer.touched[sid] = true;
+  saveTimer();
+}
+function setNotes(aid, sid, text) {
+  if (timer && timer.aid !== aid) return;
+  const rec = dayRecord(aid, sid, recordDay(aid));
+  if (rec) { rec.notes = text.trim(); save(); if (!timer) return; }
+  if (!timer) createTimer(aid, sid);
+  timer.notes[sid] = text;
+  if (!rec) timer.touched[sid] = true;
   saveTimer();
 }
 
@@ -805,7 +846,7 @@ const actions = {
     if (timer?.aid === aid) {
       if (timer.sid === sid && timer.running) timer.runStart = Date.now();
       for (const k of ['bySid', 'values', 'notes', 'touched']) delete timer[k][sid];
-      if (timer.sid === sid) { timer.sid = a.subs[0]?.id ?? ''; timer.values[timer.sid] ||= lastValues(aid, timer.sid); }
+      if (timer.sid === sid) { timer.sid = a.subs[0]?.id ?? ''; loadSub(timer.sid); }
       saveTimer(); syncWakeLock();
     }
     save(); location.hash = `#/setup/a/${aid}`;
@@ -924,13 +965,13 @@ const actions = {
         if (!timer.touched[sid]) continue;
         const values = {};
         for (const v of subVars(aid, sid)) {
-          const raw = String(timer.values[sid]?.[v.id] ?? '').trim();
-          if (raw !== '') values[v.id] = v.type === 'number' && !isNaN(Number(raw)) ? Number(raw) : raw;
+          const val = parseVal(v, timer.values[sid]?.[v.id]);
+          if (val !== undefined) values[v.id] = val;
         }
-        db.sessions.push({
-          id: uid(), aid, sid, date, start: (timer.startedAt || Date.now()) + n,
-          durationSec: Math.round((timer.bySid[sid] || 0) / 1000), values, notes: (timer.notes[sid] || '').trim(),
-        });
+        const secs = Math.round((timer.bySid[sid] || 0) / 1000), notes = (timer.notes[sid] || '').trim();
+        const rec = dayRecord(aid, sid, date);
+        if (rec) { rec.durationSec = (rec.durationSec || 0) + secs; rec.values = values; rec.notes = notes; }
+        else db.sessions.push({ id: uid(), aid, sid, date, start: (timer.startedAt || Date.now()) + n, durationSec: secs, values, notes });
         n++;
       }
       timer = null; saveTimer(); syncWakeLock();
@@ -983,13 +1024,7 @@ document.addEventListener('input', (e) => {
   const { aid, sid, var: vid, field } = e.target.dataset;
   if (!aid || sid === undefined) return;
   if (vid) setVar(aid, sid, vid, e.target.value);
-  else if (field === 'notes') {
-    if (timer && timer.aid !== aid) return;
-    if (!timer) createTimer(aid, sid);
-    timer.notes[sid] = e.target.value;
-    timer.touched[sid] = true;
-    saveTimer();
-  }
+  else if (field === 'notes') setNotes(aid, sid, e.target.value);
 });
 
 document.addEventListener('change', (e) => {
