@@ -296,16 +296,21 @@ function toast(msg) {
 }
 
 /* ---------- Modal (replaces prompt/confirm, which are clumsy on phones) ---------- */
+// A field of type 'group' shows its own fields side by side under a small heading.
+const fieldHtml = (f) => f.type === 'group'
+  ? `<fieldset class="field-group"><legend>${f.color ? `<span class="swatch" style="background:${f.color}"></span>` : ''}${esc(f.label)}</legend>
+      <div class="field-row">${f.fields.map(fieldHtml).join('')}</div></fieldset>`
+  : f.type === 'select'
+  ? `<label>${esc(f.label)}<select name="${f.name}">${f.options.map((o) =>
+      `<option value="${esc(o.value)}" ${o.value === f.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select></label>`
+  : `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}"
+      ${f.required ? 'required' : ''} ${f.inputmode ? `inputmode="${f.inputmode}"` : ''} autocomplete="off" maxlength="80"></label>`;
 function openModal({ title, message, fields = [], ok = 'Save', danger = false }) {
   return new Promise((resolve) => {
     const dlg = $('#modal'), form = $('#modalForm');
     form.innerHTML = `<h2>${esc(title)}</h2>
       ${message ? `<p class="muted">${esc(message)}</p>` : ''}
-      ${fields.map((f) => f.type === 'select'
-        ? `<label>${esc(f.label)}<select name="${f.name}">${f.options.map((o) =>
-            `<option value="${esc(o.value)}" ${o.value === f.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select></label>`
-        : `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}"
-            ${f.required ? 'required' : ''} ${f.inputmode ? `inputmode="${f.inputmode}"` : ''} autocomplete="off" maxlength="80"></label>`).join('')}
+      ${fields.map(fieldHtml).join('')}
       <div class="modal-actions">
         <button type="button" class="btn" data-cancel>Cancel</button>
         <button type="submit" class="btn ${danger ? 'danger' : 'primary'}">${esc(ok)}</button>
@@ -315,8 +320,9 @@ function openModal({ title, message, fields = [], ok = 'Save', danger = false })
     form.onsubmit = (e) => {
       e.preventDefault();
       const fd = new FormData(form), out = {};
-      for (const f of fields) out[f.name] = String(fd.get(f.name) || '').trim();
-      if (fields.some((f) => f.required && !out[f.name])) return;
+      const flat = fields.flatMap((f) => f.type === 'group' ? f.fields : [f]);
+      for (const f of flat) out[f.name] = String(fd.get(f.name) || '').trim();
+      if (flat.some((f) => f.required && !out[f.name])) return;
       finish(out);
     };
     $('[data-cancel]', form).onclick = () => finish(null);
@@ -351,6 +357,70 @@ async function phaseForm(title, p = {}) {
     const total = (parseInt(min, 10) || 0) * 60 + (parseInt(sec, 10) || 0);
     if (total > 0) return { name, durationSec: total, color, alarm };
     error = 'Give the phase a duration of at least 1 second.';
+  }
+}
+
+/* Phase presets: each lists the kinds of phase it uses (with default minutes, colour
+   and alarm, all adjustable when adding it) and the order they run in. */
+const PHASE_PRESETS = {
+  pomodoro: {
+    label: 'Pomodoro',
+    kinds: {
+      work: { name: 'Work', min: 25, color: '#e5534b', alarm: 'bell' },
+      short: { name: 'Short Rest', min: 5, color: '#2fbf71', alarm: 'chime' },
+      long: { name: 'Long Rest', min: 15, color: '#4f8cff', alarm: 'chime' },
+    },
+    order: ['work', 'short', 'work', 'short', 'work', 'long'],
+  },
+  fivebyfive: {
+    label: 'Lifting 5x5',
+    kinds: {
+      rest: { name: 'Rest', min: 5, color: '#4f8cff', alarm: 'bell' },
+    },
+    order: ['rest', 'rest', 'rest', 'rest', 'rest'],
+  },
+};
+const presetSummary = (pr) => pr.order.map((k) => pr.kinds[k].name).join(' → ');
+
+// Pick a preset, adjust its phases, then add them (replacing or after the current ones).
+async function presetForm(aid) {
+  const a = getAct(aid), existing = (a.phases || []).length;
+  const pick = await openModal({
+    title: 'Add preset',
+    fields: [
+      { name: 'preset', label: 'Preset', type: 'select', value: Object.keys(PHASE_PRESETS)[0],
+        options: Object.entries(PHASE_PRESETS).map(([value, pr]) => ({ value, label: `${pr.label} · ${plural(pr.order.length, 'phase', 'phases')}` })) },
+      ...(existing ? [{ name: 'mode', label: `Existing phases (${existing})`, type: 'select', value: 'replace',
+        options: [{ value: 'replace', label: 'Replace them' }, { value: 'append', label: 'Keep them and add after' }] }] : []),
+    ],
+    ok: 'Next',
+  });
+  if (!pick) return null;
+  const pr = PHASE_PRESETS[pick.preset];
+  if (!pr) return null;
+  const cur = Object.fromEntries(Object.entries(pr.kinds).map(([k, d]) => [k, { min: String(d.min), color: d.color, alarm: d.alarm }]));
+  let error = '';
+  for (;;) {
+    const r = await openModal({
+      title: pr.label, message: error || presetSummary(pr),
+      fields: Object.entries(pr.kinds).map(([k, d]) => ({
+        type: 'group', label: d.name, color: cur[k].color,
+        fields: [
+          { name: `${k}_min`, label: 'Minutes', value: cur[k].min, inputmode: 'decimal' },
+          { name: `${k}_color`, label: 'Colour', type: 'select', value: cur[k].color, options: PHASE_COLORS.map(([value, label]) => ({ value, label })) },
+          { name: `${k}_alarm`, label: 'Alarm', type: 'select', value: cur[k].alarm,
+            options: Object.entries(ALARMS).map(([value, al]) => ({ value, label: al.label })) },
+        ],
+      })),
+      ok: `Add ${pr.order.length} phases`,
+    });
+    if (!r) return null;
+    for (const k of Object.keys(pr.kinds)) cur[k] = { min: r[`${k}_min`], color: r[`${k}_color`], alarm: r[`${k}_alarm`] };
+    const secs = Object.fromEntries(Object.keys(pr.kinds).map((k) => [k, Math.round((parseFloat(cur[k].min.replace(',', '.')) || 0) * 60)]));
+    const bad = Object.keys(pr.kinds).find((k) => !(secs[k] > 0));
+    if (bad) { error = `Give ${pr.kinds[bad].name} at least 1 second (e.g. 0.5 for 30 seconds).`; continue; }
+    const phases = pr.order.map((k) => ({ id: uid(), name: pr.kinds[k].name, durationSec: secs[k], color: cur[k].color, alarm: cur[k].alarm }));
+    return { phases, replace: pick.mode !== 'append' };
   }
 }
 
@@ -671,7 +741,10 @@ function setupActivity(aid) {
         <p class="muted small" style="margin:${(a.phases || []).length ? '10px' : '0'} 0 0">Optional. The timer counts down each phase,
           plays its alarm when it ends, then moves to the next phase and waits for you to press Start. After the last phase it goes back to the first.
           Without phases, the timer simply counts up.</p>
-        <button class="btn small block" data-action="addPhase" data-aid="${aid}">+ Add phase</button>
+        <div class="btn-row">
+          <button class="btn small" data-action="addPhase" data-aid="${aid}">+ Add phase</button>
+          <button class="btn small" data-action="addPreset" data-aid="${aid}">+ Add preset</button>
+        </div>
       </div>
 
       <div class="btn-row" style="margin-top:28px">
@@ -925,6 +998,15 @@ const actions = {
     (getAct(aid).phases ||= []).push({ id: uid(), ...p });
     save(); render();
   },
+  async addPreset({ aid }) {
+    const r = await presetForm(aid);
+    if (!r) return;
+    const a = getAct(aid);
+    a.phases = r.replace ? r.phases : [...(a.phases || []), ...r.phases];
+    // A running session on this activity starts the new phases from the top.
+    if (r.replace) { ui.phaseIdx[aid] = 0; if (timer?.aid === aid) { settle(); timer.phaseIdx = 0; timer.phaseMs = 0; saveTimer(); } }
+    save(); toast(`${plural(r.phases.length, 'phase', 'phases')} added ✓`); render();
+  },
   async editPhase({ aid, idx }) {
     const p = getAct(aid).phases[idx];
     const r = await phaseForm('Edit phase', p);
@@ -1043,6 +1125,11 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   if (e.target.dataset.change === 'calFilter') { ui.calFilter = e.target.value; render(); }
+  // Preset dialog: keep a group's colour swatch in step with its colour choice.
+  if (e.target.name?.endsWith('_color')) {
+    const sw = e.target.closest('.field-group')?.querySelector('legend .swatch');
+    if (sw) sw.style.background = e.target.value;
+  }
 });
 
 $('#importFile').addEventListener('change', async (e) => {

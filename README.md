@@ -24,6 +24,9 @@ Plain HTML/CSS/JS — no build step, no server, no dependencies.
   and alarm sound (chime, beep, bell, buzzer, vibrate only or silent). The timer counts down the current
   phase and shows all phases as coloured buttons; when a phase ends the alarm plays, the timer stops and
   moves to the next phase (wrapping to the first), and waits for you to press Start.
+  **+ Add preset** adds a ready-made set of phases: for now **Pomodoro** (Work → Short Rest → Work →
+  Short Rest → Work → Long Rest), whose minutes, colour and alarm you can adjust for each kind of phase
+  before adding. It can replace the current phases or go after them.
   Phones may hold back the alarm while the screen is off or the browser is in the background; the
   timer keeps the screen awake while it runs to avoid that, where the browser supports it.
 - **Done / Skipped** for each activity per day: **Finish & mark today done** on the practice screen marks it done; to mark a day skipped or clear a mark, use the Done / Skipped buttons in the calendar's day details (tap again to clear).
